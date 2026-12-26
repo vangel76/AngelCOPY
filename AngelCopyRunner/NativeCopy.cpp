@@ -679,13 +679,24 @@ bool MoveOneFile(const Item& it, const CopySink& sink) {
     return true;
 }
 
+// A junction or symlink: renaming it moves no content. (A cloud folder is a
+// reparse point, too, and does carry its content.)
+bool IsNameLink(const std::wstring& path) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(ExtPath(path).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           IsReparseTagNameSurrogate(fd.dwReserved0);
+}
+
 // Whole-tree move fast path: destination absent and the rename sticks — the
 // entire tree moves in one metadata operation. Afterwards the moved tree is
 // walked (cheap) so the progress totals still add up.
 bool TryRenameTree(const RoboJob& job, const CopySink& sink) {
     // Same guard as TryQuickRenameMove: a whole-tree rename cannot honor
     // active directory exclusions — it would move the excluded caches along.
-    if (AnyExcludedDirs()) return false;
+    if (AnyExcludedDirs() && !IsNameLink(job.srcDir)) return false;
     if (GetFileAttributesW(ExtPath(job.dstDir).c_str()) != INVALID_FILE_ATTRIBUTES)
         return false;
     if (!MoveFileExW(ExtPath(job.srcDir).c_str(), ExtPath(job.dstDir).c_str(), 0))
@@ -934,17 +945,6 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
         RunTogether(op, jobs.data(), jobs.size(), policy, sink, anyError, anyCopied);
     }
     return anyError ? 8 : (anyCopied ? 1 : 0);
-}
-
-// A junction or symlink: renaming it moves no content. (A cloud folder is a
-// reparse point, too, and does carry its content.)
-bool IsNameLink(const std::wstring& path) {
-    WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW(ExtPath(path).c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    FindClose(h);
-    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
-           IsReparseTagNameSurrogate(fd.dwReserved0);
 }
 
 bool TryQuickRenameMove(const RoboJob& job) {

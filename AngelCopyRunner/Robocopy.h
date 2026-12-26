@@ -53,9 +53,10 @@ struct RoboJob {
     // every file keeps its name. Whole-tree self-copy is handled by renaming
     // dstDir instead, so this stays empty there.
     std::vector<std::wstring> dstNames;
-    // A move item behind a link inside a folder the same plan moves: it has to
-    // run before that folder, while its path still leads there.
-    bool viaLink = false;
+    // A move item that has to run before the folder or link it lies in moves,
+    // while its path still leads there: the folder's walk does not reach it, or
+    // it is reached through a selected link.
+    bool runsFirst = false;
 };
 
 // Turn (operation, destination, sources) into a minimal set of robocopy jobs.

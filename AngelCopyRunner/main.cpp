@@ -281,10 +281,14 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::wstring> sources;
     if (!CollectOrFail(argc, argv, base + 2, sources)) return 3;
 
-    std::vector<RoboJob> jobs =
-        PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
-    // A mirror keeps the source's names, so it refuses equal ones instead.
-    if (!sync) KeepSameNamesApart(jobs);
+    auto plan = [&] {
+        std::vector<RoboJob> planned =
+            PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
+        // A mirror keeps the source's names, so it refuses equal ones instead.
+        if (!sync) KeepSameNamesApart(planned);
+        return planned;
+    };
+    std::vector<RoboJob> jobs = plan();
     // Nothing moves before the plan is accepted. Selected links are judged
     // later: renaming one is safe wherever it goes, even into the folder it
     // points at, which PlanOk would refuse for copying its contents.
@@ -299,10 +303,6 @@ int wmain(int argc, wchar_t** argv) {
             if (!isLink(j)) others.push_back(j);
         if (!PlanOk(others, sync, consoleMode)) return 3; // nothing touched
     }
-    // Items behind a link have to run first, so nothing may be renamed ahead.
-    const bool ordered = std::any_of(jobs.begin(), jobs.end(),
-                                     [](const RoboJob& j) { return j.viaLink; });
-
     // GUI runs collect the scan's per-file verdicts, so the copy phase
     // consumes them (SetCarriedClasses below) rather than paying a SECOND
     // round of destination stats. Console runs scan nothing first.
@@ -323,10 +323,18 @@ int wmain(int argc, wchar_t** argv) {
         if (unreal) {
             UnrealChoice uc = AskUnrealPreset();
             if (uc.cancelled) return 0; // aborted before anything was touched
-            if (uc.skipCaches) SetExcludedDirs(UnrealExcludeNames());
+            if (uc.skipCaches) {
+                SetExcludedDirs(UnrealExcludeNames());
+                // Planned again: what was selected inside a skipped folder is
+                // no longer taken along and needs its own job.
+                jobs = plan();
+            }
         }
     }
 
+    // Some items have to run first, so then nothing may be renamed ahead.
+    const bool ordered = std::any_of(jobs.begin(), jobs.end(),
+                                     [](const RoboJob& j) { return j.runsFirst; });
     // Past the last question that calls the whole move off: rename the links.
     if (op == Operation::Move && !ordered) {
         std::vector<RoboJob> rest, renamed;
