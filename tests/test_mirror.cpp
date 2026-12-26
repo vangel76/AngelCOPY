@@ -193,6 +193,23 @@ int wmain() {
     }
     clash();
     {
+        // In the meantime the source folder has become a link, which no copy
+        // follows: nothing takes the old entry's place.
+        Run r;
+        r.beforeCopy = [&] {
+            Shell(L"rd /s /q \"" + g_src + L"\\was-file\"");
+            Shell(L"mklink /J \"" + g_src + L"\\was-file\" \"" + g_src + L"\\sub\"");
+        };
+        r.Go();
+        check(r.rc == 1 && Read(g_dst + L"\\was-file") == "old file",
+              "an old entry that nothing replaced is put back");
+        const auto jobs = PlanJobs(Operation::Copy, root + L"\\dst", {g_src});
+        bool listed = false;
+        for (const auto& e : ScanExtras(jobs)) listed |= e == g_dst + L"\\was-file";
+        check(!listed, "  and is no extra the next time");
+    }
+    clash();
+    {
         Run r; r.cancelAfterCopy = true; r.Go();
         check(!r.purgeRan && r.kept == 2 && Read(g_dst + L"\\was-file\\new.txt") == "new" &&
                   Read(g_dst + L"\\was-file.angelcopy-old-1") == "old file" &&

@@ -131,7 +131,7 @@ bool DecideEachImage(Operation op, const std::vector<RoboJob>& jobs,
         unsigned long long restCount = 0;
         std::vector<std::wstring> rest;
         for (const ConflictItem& c : scan.conflictItems) {
-            if (decisions.count(acutil::LowerCopy(c.src))) continue;
+            if (decisions.count(acutil::LowerCopy(c.dst))) continue;
             ++restCount;
             if (rest.size() < 500) rest.push_back(c.dst);
         }
@@ -184,6 +184,7 @@ bool PlanOk(const std::vector<RoboJob>& jobs, bool mirror, bool consoleMode) {
     loc::S id;
     switch (issue.problem) {
     case PlanProblem::TargetInsideSource: id = loc::S::PlanTargetInSource; break;
+    case PlanProblem::TargetOverSource:   id = loc::S::PlanTargetOverSource; break;
     case PlanProblem::SourceInsideTarget: id = loc::S::PlanSourceInTarget; break;
     case PlanProblem::SameTarget:         id = loc::S::PlanSameTarget; break;
     default: return true;
@@ -284,6 +285,16 @@ int wmain(int argc, wchar_t** argv) {
         PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
     // A mirror keeps the source's names, so it refuses equal ones instead.
     if (!sync) KeepSameNamesApart(jobs);
+    // Renaming a selected link is safe wherever it goes, even into the folder it
+    // points at, which PlanOk would refuse for copying its contents.
+    if (op == Operation::Move)
+        jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const RoboJob& j) {
+                       const DWORD a = GetFileAttributesW(
+                           acutil::ExtLongPath(j.srcDir).c_str());
+                       return a != INVALID_FILE_ATTRIBUTES &&
+                              (a & FILE_ATTRIBUTE_REPARSE_POINT) &&
+                              TryQuickRenameMove(j);
+                   }), jobs.end());
     if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
 
     // GUI runs collect the scan's per-file verdicts, so the copy phase

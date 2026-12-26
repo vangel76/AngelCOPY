@@ -116,6 +116,33 @@ std::wstring UniqueCopyName(const std::wstring& dir, const std::wstring& name,
     }
 }
 
+bool IsLink(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(Ext(path).c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+// Search results can offer a folder together with something inside it. A move
+// takes the inner item along with its folder, so its own job would only find
+// its source gone.
+void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
+    std::unordered_set<std::wstring> moved;
+    for (const RoboJob& j : jobs)
+        if (j.files.empty() && !IsLink(j.srcDir)) moved.insert(j.srcDir);
+    auto inside = [&](std::wstring p) { // p itself or a folder above it
+        for (;;) {
+            if (moved.count(p)) return true;
+            const std::wstring up = ParentDir(p);
+            if (up.size() >= p.size()) return false;
+            p = up;
+        }
+    };
+    jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const RoboJob& j) {
+                   if (!j.files.empty()) return inside(j.srcDir);
+                   const std::wstring up = ParentDir(j.srcDir);
+                   return up.size() < j.srcDir.size() && inside(up);
+               }), jobs.end());
+}
+
 } // namespace
 
 std::vector<RoboJob> PlanJobs(Operation op,
@@ -131,7 +158,9 @@ std::vector<RoboJob> PlanJobs(Operation op,
     for (const auto& raw : sources) {
         std::wstring src = StripTrailingSep(raw);
         if (src.empty()) continue;
-        if (!seen.insert(LowerCopy(src)).second) continue; // listed twice
+        // Listed twice. Compared exactly: in a case-sensitive folder "README" and
+        // "readme" are two files.
+        if (!seen.insert(src).second) continue;
 
         if (IsDirectory(src)) {
             // Whole-tree copy: C:\a\sub  ->  dest\sub
@@ -182,6 +211,7 @@ std::vector<RoboJob> PlanJobs(Operation op,
             }
         }
     }
+    if (!isCopy) DropItemsInMovedFolders(jobs);
     return jobs;
 }
 
@@ -223,7 +253,7 @@ public:
         const DWORD a = GetFileAttributesW(Ext(p).c_str());
         // The last component names itself unless it is a root, a link or
         // possibly an 8.3 short name.
-        if (IsDriveRoot(p) || parent.size() >= p.size() ||
+        if (PathIsRootW(p.c_str()) || parent.size() >= p.size() ||
             (a != INVALID_FILE_ATTRIBUTES &&
              ((a & FILE_ATTRIBUTE_REPARSE_POINT) ||
               name.find(L'~') != std::wstring::npos))) {
@@ -245,7 +275,7 @@ private:
         if (v.empty()) {
             // Missing or unreadable: resolve what is above it, keep the rest.
             const std::wstring up = ParentDir(dir);
-            v = (IsDriveRoot(dir) || up.size() >= StripTrailingSep(dir).size())
+            v = (PathIsRootW(dir.c_str()) || up.size() >= StripTrailingSep(dir).size())
                     ? dir : JoinPath(ParentKey(up), BaseName(dir));
         }
         v = Key(v);
@@ -311,6 +341,13 @@ PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror) {
         dstKeys.push_back(keys.Of(j.dstDir));
         if (j.files.empty() && SameOrInside(dstKeys.back(), srcKeys.back()))
             return {PlanProblem::TargetInsideSource, j.dstDir};
+        // Merging "a\\a" upwards into "a" is fine unless there is an "a\\a\\a":
+        // its files would land on files of the source that are still to be
+        // copied.
+        if (j.files.empty() && !mirror && SameOrInside(srcKeys.back(), dstKeys.back()) &&
+            Exists(JoinPath(j.srcDir, srcKeys.back().substr(
+                                          JoinPath(dstKeys.back(), L"").size()))))
+            return {PlanProblem::TargetOverSource, j.srcDir};
     }
     if (!mirror) return {};
     // A mirror deletes below every destination folder. No source may live
@@ -385,18 +422,18 @@ FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
 
 namespace {
 
-void CollectClass(ScanResult& acc, FileClass fc, const std::wstring& src) {
-    // Fast-path Lonely entries arrive with an empty src (no strings built);
+void CollectClass(ScanResult& acc, FileClass fc, const std::wstring& dst) {
+    // Fast-path Lonely entries arrive with an empty dst (no strings built);
     // the engine's dstFresh shortcut covers those statlessly anyway.
-    if (g_collectClasses && !src.empty())
-        acc.classes.emplace(LowerCopy(src), fc);
+    if (g_collectClasses && !dst.empty())
+        acc.classes.emplace(LowerCopy(dst), fc);
 }
 
 void Account(ScanResult& acc, FileClass fc, unsigned long long size,
              unsigned long long dstSize, const std::wstring& src,
              const std::wstring& dst) {
     unsigned long long grow = (size > dstSize) ? size - dstSize : 0;
-    CollectClass(acc, fc, src);
+    CollectClass(acc, fc, dst);
     switch (fc) {
     case FileClass::Lonely:
         acc.lonelyFiles++; acc.lonelyBytes += size;
@@ -678,6 +715,14 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
             if (IsAbsent(src)) out.push_back(dst); // not in the source at all
             continue;
         }
+        // A SOURCE-side reparse point is neither copied nor traversed. The copy
+        // phase skips source links entirely (ScanTree/WalkStream `continue` on
+        // them), so descending here would compare the destination against the
+        // LINK TARGET's contents and purge everything that isn't in it —
+        // destination data loss driven by a link the copy never followed. For
+        // the same reason an entry of another type is no extra: nothing would
+        // take its place.
+        if (sa & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         bool srcIsDir = (sa & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (srcIsDir != dstIsDir) {
             // Type mismatch: the copy phase can only recreate it if the old
@@ -685,12 +730,6 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
             out.push_back(dst);
             continue;
         }
-        // A SOURCE-side reparse point must not be traversed either. The copy
-        // phase skips source junctions entirely (ScanTree/WalkStream `continue`
-        // on them), so descending here would compare the destination against
-        // the LINK TARGET's contents and purge everything that isn't in it —
-        // destination data loss driven by a link the copy never followed.
-        if (sa & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         if (dstIsDir && !dstIsLink) FindExtras(src, dst, out, prog, depth + 1);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -745,8 +784,8 @@ void SetCarriedClasses(std::unordered_map<std::wstring, FileClass>&& m) {
 
 bool AnyCarriedClasses() { return !g_carriedClasses.empty(); }
 
-bool LookupCarriedClass(const std::wstring& srcLower, FileClass& fc) {
-    auto it = g_carriedClasses.find(srcLower);
+bool LookupCarriedClass(const std::wstring& dstLower, FileClass& fc) {
+    auto it = g_carriedClasses.find(dstLower);
     if (it == g_carriedClasses.end()) return false;
     fc = it->second;
     return true;
@@ -762,8 +801,8 @@ void SetFileDecisions(std::unordered_map<std::wstring, FileDecision>&& m) {
 
 bool AnyFileDecisions() { return !g_fileDecisions.empty(); }
 
-bool LookupFileDecision(const std::wstring& srcLower, FileDecision& d) {
-    auto it = g_fileDecisions.find(srcLower);
+bool LookupFileDecision(const std::wstring& dstLower, FileDecision& d) {
+    auto it = g_fileDecisions.find(dstLower);
     if (it == g_fileDecisions.end()) return false;
     d = it->second;
     return true;
@@ -776,7 +815,7 @@ void AdjustForDecisions(const std::vector<ConflictItem>& items, Conflict policy,
     skipped.byChoice = true;
     for (const ConflictItem& it : items) {
         FileDecision d;
-        if (!LookupFileDecision(LowerCopy(it.src), d)) continue;
+        if (!LookupFileDecision(LowerCopy(it.dst), d)) continue;
         const unsigned long long grow =
             (it.size > it.dstSize) ? it.size - it.dstSize : 0;
         const bool policyCopies = PolicyCopies(policy, it.fc);

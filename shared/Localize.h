@@ -160,6 +160,7 @@ enum class S {
     CmpRenameTo,       // new name for "Keep both" (%s)
     // Refused before anything is touched; the path follows on its own line.
     PlanTargetInSource, PlanSourceInTarget, PlanSameTarget,
+    PlanTargetOverSource,
     MirrorKept,        // appended to the path of the set-aside old entry
 
     COUNT

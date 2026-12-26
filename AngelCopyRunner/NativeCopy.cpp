@@ -96,10 +96,10 @@ bool PolicySkips(Conflict policy, FileClass fc) {
 // re-stats were the entire copy phase. A miss (file appeared or the map was
 // discarded over the memory cap) stats for real, so carried verdicts are
 // an optimization, never the only truth.
-FileClass ClassifyOrCarried(const std::wstring& src, const std::wstring& dst,
+FileClass ClassifyOrCarried(const std::wstring& dst,
                             unsigned long long size, const FILETIME& mtime) {
     FileClass fc = FileClass::Lonely; // overwritten on a lookup hit (C4701)
-    if (AnyCarriedClasses() && LookupCarriedClass(acutil::LowerCopy(src), fc))
+    if (AnyCarriedClasses() && LookupCarriedClass(acutil::LowerCopy(dst), fc))
         return fc;
     unsigned long long dstSize = 0;
     return ClassifyFile(dst, size, mtime, dstSize);
@@ -125,7 +125,7 @@ bool DecideSkip(Item& it, FileClass fc, Conflict policy) {
     if (AnyFileDecisions() &&
         (fc == FileClass::DiffNewer || fc == FileClass::DiffOlder)) {
         FileDecision d;
-        if (LookupFileDecision(acutil::LowerCopy(it.src), d)) {
+        if (LookupFileDecision(acutil::LowerCopy(it.dst), d)) {
             switch (d.action) {
             case FileAction::Skip:      return true;
             case FileAction::Overwrite: return false;
@@ -272,7 +272,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
                     // to the ring here, a worker can't do that).
                     FileClass fc = dstFresh
                                        ? FileClass::Lonely
-                                       : ClassifyOrCarried(it.src, it.dst, size,
+                                       : ClassifyOrCarried(it.dst, size,
                                                            fd.ftLastWriteTime);
                     if (DecideSkip(it, fc, policy)) {
                         if (sink.onSkip) sink.onSkip(it.src, it.size);
@@ -827,7 +827,7 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
                                 // stat cost instead of the walk thread alone.
                                 // Carried scan verdicts skip the stat entirely.
                                 FileClass fc = ClassifyOrCarried(
-                                    it.src, it.dst, it.size, it.mtime);
+                                    it.dst, it.size, it.mtime);
                                 if (DecideSkip(it, fc, policy)) {
                                     if (sink.onSkip) sink.onSkip(it.src, it.size);
                                     continue;
@@ -882,7 +882,7 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
                 unsigned long long size =
                     ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
                 FileClass fc =
-                    ClassifyOrCarried(src, dst, size, fa.ftLastWriteTime);
+                    ClassifyOrCarried(dst, size, fa.ftLastWriteTime);
                 Item it{std::move(src), std::move(dst), size};
                 if (DecideSkip(it, fc, policy)) plan.skips.push_back(std::move(it));
                 else if (size >= kBigFileBytes) plan.big.push_back(std::move(it));

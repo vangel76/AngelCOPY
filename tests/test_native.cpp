@@ -587,7 +587,7 @@ static void TestCarriedClasses() {
     auto jobs = PlanJobs(Operation::Copy, base + L"\\dest", sources);
 
     std::unordered_map<std::wstring, FileClass> m;
-    m[acutil::LowerCopy(base + L"\\src\\changed.txt")] = FileClass::Same;
+    m[acutil::LowerCopy(base + L"\\dest\\src\\changed.txt")] = FileClass::Same;
     SetCarriedClasses(std::move(m));
 
     Counts c;
@@ -681,7 +681,7 @@ static void TestFileDecisions() {
             FileDecision d;
             d.action = a;
             d.newName = nn;
-            m[acutil::LowerCopy(S + L"\\" + n)] = d;
+            m[acutil::LowerCopy(D + L"\\" + n)] = d;
         };
         put(L"a.jpg", FileAction::Overwrite, L"");
         put(L"b.jpg", FileAction::Skip, L"");
@@ -729,9 +729,9 @@ static void TestFileDecisions() {
         FileDecision d;
         d.action = FileAction::Rename;
         d.newName = L"p (2).jpg";
-        m[acutil::LowerCopy(base + L"\\src\\p.jpg")] = d;
+        m[acutil::LowerCopy(base + L"\\dest\\p.jpg")] = d;
         d.newName = L"q (2).jpg"; // deliberately taken (appeared after the prompt)
-        m[acutil::LowerCopy(base + L"\\src\\q.jpg")] = d;
+        m[acutil::LowerCopy(base + L"\\dest\\q.jpg")] = d;
         SetFileDecisions(std::move(m));
     }
     std::vector<std::wstring> mv{base + L"\\src\\p.jpg", base + L"\\src\\q.jpg"};
@@ -802,9 +802,9 @@ static void TestAdjustForDecisions() {
     };
     std::unordered_map<std::wstring, FileDecision> m;
     FileDecision d;
-    d.action = FileAction::Skip;      m[L"c:\\s\\o.jpg"] = d;
-    d.action = FileAction::Overwrite; m[L"c:\\s\\k.jpg"] = d;
-    d.action = FileAction::Rename;    d.newName = L"r (2).jpg"; m[L"c:\\s\\r.jpg"] = d;
+    d.action = FileAction::Skip;      m[L"c:\\d\\o.jpg"] = d;
+    d.action = FileAction::Overwrite; m[L"c:\\d\\k.jpg"] = d;
+    d.action = FileAction::Rename;    d.newName = L"r (2).jpg"; m[L"c:\\d\\r.jpg"] = d;
     SetFileDecisions(std::move(m));
 
     // Policy Replace copies all four: bytes 650, files 4, need = growth 60+190+10+50.
@@ -1140,8 +1140,54 @@ static void TestCheckJobs() {
     check(problem(b, {b + L"\\o\\a", b + L"\\a\\a\\f.txt"}, true) ==
               PlanProblem::SourceInsideTarget,
           "  also if another item's purge would hit it");
+    MakeDirs({b + L"\\a\\a\\a"});
+    check(problem(b, {b + L"\\a\\a"}, false) == PlanProblem::TargetOverSource,
+          "  and no copy that would land on its own source");
+    check(problem(L"\\\\localhost\\c$\\new", {L"\\\\localhost\\c$"}, false) ==
+              PlanProblem::TargetInsideSource,
+          "a whole share into itself (needs the admin share)");
+    check(PlanJobs(Operation::Copy, b, {b + L"\\ab\\README", b + L"\\ab\\readme"})[0]
+                  .files.size() == 2,
+          "names differing only in case may be two files");
     check(problem(b + L"\\ab", {b + L"\\a", b + L"\\o\\a"}, true) == PlanProblem::SameTarget,
           "two sources mirrored onto one folder");
+    RmTree(b);
+}
+
+static void TestNestedSelection() {
+    printf("A folder selected together with something inside it:\n");
+    std::wstring b = g_root + L"\\nested";
+    auto setup = [&] {
+        RmTree(b);
+        MakeDirs({b, b + L"\\a", b + L"\\a\\b", b + L"\\dst"});
+        WriteFileText(b + L"\\a\\f.txt", "f", 0);
+        WriteFileText(b + L"\\a\\b\\g.txt", "g", 0);
+    };
+    const std::vector<std::wstring> sel{b + L"\\a", b + L"\\a\\f.txt", b + L"\\a\\b"};
+    setup();
+    {
+        // The same source is up to date in one place and missing in the other.
+        CopyFileW((b + L"\\a\\f.txt").c_str(), (b + L"\\dst\\f.txt").c_str(), FALSE);
+        MakeDirs({b + L"\\dst\\a"});
+        auto jobs = PlanJobs(Operation::Copy, b + L"\\dst", sel);
+        SetCollectClasses(true);
+        ScanResult s = ScanJobs(jobs);
+        SetCollectClasses(false);
+        SetCarriedClasses(std::move(s.classes));
+        Counts c;
+        RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, c.Sink());
+        SetCarriedClasses({});
+        check(ReadText(b + L"\\dst\\a\\f.txt") == "f" && c.files == 3 && c.skips == 1,
+              "copy: each destination gets its own verdict");
+    }
+    setup();
+    {
+        Counts c;
+        int rc = RunPlan(Operation::Move, b + L"\\dst", sel, c);
+        check(rc == 1 && c.errors == 0 && Exists(b + L"\\dst\\a\\b\\g.txt") &&
+                  !Exists(b + L"\\dst\\b") && !Exists(b + L"\\a"),
+              "move: the inner items go along with their folder");
+    }
     RmTree(b);
 }
 
@@ -1184,6 +1230,7 @@ int wmain() {
     TestAdjustForDecisions();
     TestConflictItems();
     TestPathHelpers();
+    TestNestedSelection();
     TestCheckJobs();
     TestFailuresCount();
     TestSameNames();
