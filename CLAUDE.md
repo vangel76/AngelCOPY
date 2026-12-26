@@ -432,6 +432,12 @@ build.bat                                             REM -> dist\*.dll, *.exe
     entered, same as the deleter. Bench scenario D's "sequential recursive (Delete.cpp
     today)" label is the OLD algorithm kept as the bench baseline, not the
     shipping code.
+  - **All selected items share ONE pool** (`DeleteTargets`), and their
+    attributes are read by eight threads (`StatTargets`). A pool per target made
+    300 selected folders about three times slower than one folder holding them.
+    Each folder is removed as soon as its last batch is through (`TreeState`).
+    Items listed twice or inside another selected folder are dropped up front.
+    Tests: `tests\test_delete.cpp` (compile with `Delete.cpp`).
   - **How much delete parallelism buys is DISK-DEPENDENT — measure per disk.**
     An early NVMe measurement of naive (non-sharded) parallelism said "~20% at
     best"; dir-sharded sharding changed that. Measured July 2026 on D: (850

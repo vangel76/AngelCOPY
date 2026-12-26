@@ -3,8 +3,11 @@
 #include "../shared/Util.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
+#include <deque>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace angelcopy {
@@ -88,9 +91,21 @@ constexpr size_t kDelChunkFiles = 256;
 // error rather than crash. No normal tree comes near this.
 constexpr int    kMaxDepth = 900;
 
+// One selected folder. All targets share one pool: with a pool per target, 300
+// selected folders cost 300 thread pools and a stop after each one (measured
+// 336 ms against 107 ms for the same files under one parent).
+struct TreeState {
+    std::vector<std::wstring> dirsPost; // written by the walk only
+    std::atomic<bool> ok{true};
+    // Open batches plus the walk itself. Whoever brings it to zero removes the
+    // folders, so a finished target is gone while others are still running.
+    std::atomic<int> pending{1};
+};
+
 struct DelItem {
     std::wstring path;
     unsigned long long size;
+    TreeState* tree; // null for a selected file
 };
 
 using DelQueue = BatchQueue<DelItem>;
@@ -100,8 +115,8 @@ using DelQueue = BatchQueue<DelItem>;
 // links inline, never followed. Real directories are collected post-order for
 // the sequential bottom-up removal afterwards.
 void WalkDelete(const std::wstring& dir, const DeleteSink& sink, DelQueue& q,
-                std::vector<std::wstring>& dirsPost, std::atomic<bool>& ok,
-                int depth = 0) {
+                TreeState& tree, int depth = 0) {
+    std::atomic<bool>& ok = tree.ok;
     if (Cancelled(sink)) return;
     if (depth >= kMaxDepth) {
         ReportError(sink, dir, ERROR_STACK_OVERFLOW);
@@ -111,7 +126,10 @@ void WalkDelete(const std::wstring& dir, const DeleteSink& sink, DelQueue& q,
 
     std::vector<DelItem> run;
     auto flush = [&] {
-        if (!run.empty()) q.Push(std::move(run));
+        if (!run.empty()) {
+            tree.pending.fetch_add(1);
+            q.Push(std::move(run));
+        }
         run = std::vector<DelItem>();
     };
 
@@ -136,56 +154,76 @@ void WalkDelete(const std::wstring& dir, const DeleteSink& sink, DelQueue& q,
                     if (!RemoveDir(child, sink)) ok = false;
                 } else {
                     flush(); // keep chunks single-directory
-                    WalkDelete(child, sink, q, dirsPost, ok, depth + 1);
+                    WalkDelete(child, sink, q, tree, depth + 1);
                 }
             } else {
                 unsigned long long size =
                     ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
-                run.push_back(DelItem{std::move(child), size});
+                run.push_back(DelItem{std::move(child), size, &tree});
                 if (run.size() >= kDelChunkFiles) flush();
             }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
     flush();
-    dirsPost.push_back(dir);
+    tree.dirsPost.push_back(dir);
 }
 
-// Returns false if anything under `dir` could not be removed.
-bool DeleteTree(const std::wstring& dir, const DeleteSink& sink) {
-    DelQueue queue;
-    std::vector<std::wstring> dirsPost;
-    std::atomic<bool> ok{true};
-
-    std::vector<std::thread> pool;
-    for (int t = 0; t < kDelThreads; ++t)
-        pool.emplace_back([&] {
-            std::vector<DelItem> chunk;
-            while (queue.Pop(chunk))
-                for (const DelItem& it : chunk) {
-                    if (Cancelled(sink)) return;
-                    if (!DeleteOneFile(it.path, it.size, sink)) ok = false;
-                }
-        });
-
-    WalkDelete(dir, sink, queue, dirsPost, ok);
-    queue.Close();
-    for (auto& t : pool) t.join();
-
-    if (Cancelled(sink)) return false;
-    // Bottom-up: every dir was pushed after its children, so plain order is
-    // already deepest-first. Only report removal errors when the files went —
-    // a dir left non-empty by a failed file delete is that failure, not a new
-    // one.
-    for (const auto& d : dirsPost) {
-        if (Cancelled(sink)) return false;
-        if (ok.load()) {
-            if (!RemoveDir(d, sink)) ok = false;
+// One batch (or the walk) of a target is through; the last one removes its
+// folders. Bottom-up: every dir was pushed after its children, so plain order
+// is already deepest-first. Only report removal errors when the files went — a
+// dir left non-empty by a failed file delete is that failure, not a new one.
+void FinishPart(TreeState& tree, const DeleteSink& sink) {
+    if (tree.pending.fetch_sub(1) != 1) return;
+    for (const auto& d : tree.dirsPost) {
+        if (Cancelled(sink)) return;
+        if (tree.ok.load()) {
+            if (!RemoveDir(d, sink)) tree.ok = false;
         } else {
             RemoveDirectoryW(Ext(d).c_str());
         }
     }
-    return ok.load();
+}
+
+// Attributes and size of every selected item, one round-trip each, fanned out:
+// thousands of selected files on a share used to be asked one after the other.
+struct TargetInfo {
+    std::wstring path;
+    DWORD attr = INVALID_FILE_ATTRIBUTES;
+    DWORD error = 0;
+    unsigned long long size = 0;
+    bool isDir() const { return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0; }
+    bool isLink() const { return (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0; }
+};
+
+std::vector<TargetInfo> StatTargets(const std::vector<std::wstring>& targets,
+                                    const std::function<bool()>& cancelled) {
+    std::vector<TargetInfo> info;
+    for (const auto& raw : targets) {
+        std::wstring t = StripSep(raw);
+        if (!t.empty()) { info.emplace_back(); info.back().path = std::move(t); }
+    }
+    std::atomic<size_t> next{0};
+    auto work = [&] {
+        for (size_t i; (i = next.fetch_add(1)) < info.size();) {
+            if (cancelled()) return;
+            WIN32_FILE_ATTRIBUTE_DATA fa{};
+            if (GetFileAttributesExW(Ext(info[i].path).c_str(),
+                                     GetFileExInfoStandard, &fa)) {
+                info[i].attr = fa.dwFileAttributes;
+                info[i].size =
+                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            } else {
+                info[i].error = GetLastError();
+            }
+        }
+    };
+    std::vector<std::thread> pool;
+    const size_t threads = (std::min)((size_t)kDelThreads, info.size());
+    for (size_t t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    return info;
 }
 
 // The pre-delete count is pure enumeration (sizes come free with the find
@@ -283,30 +321,24 @@ DeleteScan ScanDelete(const std::vector<std::wstring>& targets,
                       ScanProgress* prog) {
     DeleteScan s;
     ScanWork work;
-    for (const auto& raw : targets) {
-        if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
-        std::wstring t = StripSep(raw);
-        if (t.empty()) continue;
-        s.sample.push_back(BaseName(t));
-
-        DWORD attr = GetFileAttributesW(Ext(t).c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) continue;
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+    auto cancelled = [prog] {
+        return prog && prog->cancel.load(std::memory_order_relaxed) != 0;
+    };
+    for (const TargetInfo& t : StatTargets(targets, cancelled)) {
+        if (cancelled()) break;
+        s.sample.push_back(BaseName(t.path));
+        if (t.attr == INVALID_FILE_ATTRIBUTES) continue;
+        if (t.isDir()) {
             s.dirs += 1;
             if (prog) prog->dirs.fetch_add(1, std::memory_order_relaxed);
-            if (!(attr & FILE_ATTRIBUTE_REPARSE_POINT))
-                work.q.push_back(ScanWork::Entry{t, 0}); // pre-pool: no lock yet
+            if (!t.isLink())
+                work.q.push_back(ScanWork::Entry{t.path, 0}); // pre-pool: no lock yet
         } else {
-            WIN32_FILE_ATTRIBUTE_DATA fa{};
-            if (GetFileAttributesExW(Ext(t).c_str(), GetFileExInfoStandard, &fa)) {
-                unsigned long long sz =
-                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-                s.files += 1;
-                s.bytes += sz;
-                if (prog) {
-                    prog->files.fetch_add(1, std::memory_order_relaxed);
-                    prog->bytes.fetch_add(sz, std::memory_order_relaxed);
-                }
+            s.files += 1;
+            s.bytes += t.size;
+            if (prog) {
+                prog->files.fetch_add(1, std::memory_order_relaxed);
+                prog->bytes.fetch_add(t.size, std::memory_order_relaxed);
             }
         }
     }
@@ -325,33 +357,76 @@ DeleteScan ScanDelete(const std::vector<std::wstring>& targets,
 }
 
 int DeleteTargets(const std::vector<std::wstring>& targets, const DeleteSink& sink) {
-    bool ok = true;
-    for (const auto& raw : targets) {
-        if (Cancelled(sink)) break;
-        std::wstring t = StripSep(raw);
-        if (t.empty()) continue;
+    const std::vector<TargetInfo> info =
+        StatTargets(targets, [&sink] { return Cancelled(sink); });
 
-        DWORD attr = GetFileAttributesW(Ext(t).c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) {
-            ReportError(sink, t, GetLastError());
-            ok = false;
-            continue;
+    // An item listed twice, or together with a folder it lies in (search
+    // results allow that), goes with the first mention.
+    std::unordered_set<std::wstring> folders, seen;
+    for (const TargetInfo& t : info)
+        if (t.attr != INVALID_FILE_ATTRIBUTES && t.isDir() && !t.isLink())
+            folders.insert(acutil::LowerCopy(t.path));
+    auto covered = [&](const std::wstring& path) {
+        std::wstring k = acutil::LowerCopy(path);
+        if (!seen.insert(k).second) return true;
+        for (size_t cut; (cut = k.find_last_of(L'\\')) != std::wstring::npos;) {
+            k.resize(cut);
+            if (folders.count(k) || (k.size() == 2 && folders.count(k + L"\\")))
+                return true;
         }
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) {
-            if (attr & FILE_ATTRIBUTE_REPARSE_POINT) {
-                if (!RemoveDir(t, sink)) ok = false;
-            } else if (!DeleteTree(t, sink)) {
-                ok = false;
+        return false;
+    };
+
+    std::atomic<bool> ok{true};
+    std::deque<TreeState> trees; // stable addresses: the queue points into it
+    DelQueue queue;
+    std::vector<std::thread> pool;
+    const size_t threads = info.size() == 1 && !info[0].isDir() ? 1 : kDelThreads;
+    for (size_t t = 0; t < threads; ++t)
+        pool.emplace_back([&] {
+            std::vector<DelItem> chunk;
+            while (queue.Pop(chunk)) {
+                TreeState* tree = chunk.front().tree; // batches are never mixed
+                for (const DelItem& it : chunk) {
+                    if (Cancelled(sink)) return;
+                    if (!DeleteOneFile(it.path, it.size, sink))
+                        (tree ? tree->ok : ok) = false;
+                }
+                if (tree) FinishPart(*tree, sink);
             }
+        });
+
+    std::vector<DelItem> loose;
+    auto flush = [&] {
+        if (!loose.empty()) queue.Push(std::move(loose));
+        loose = std::vector<DelItem>();
+    };
+    for (const TargetInfo& t : info) {
+        if (Cancelled(sink)) break;
+        if (covered(t.path)) continue;
+        if (t.attr == INVALID_FILE_ATTRIBUTES) {
+            ReportError(sink, t.path, t.error);
+            ok = false;
+        } else if (!t.isDir()) {
+            loose.push_back(DelItem{t.path, t.size, nullptr});
+            if (loose.size() >= kDelChunkFiles) flush();
+        } else if (t.isLink()) {
+            if (!RemoveDir(t.path, sink)) ok = false;
         } else {
-            WIN32_FILE_ATTRIBUTE_DATA fa{};
-            unsigned long long size = 0;
-            if (GetFileAttributesExW(Ext(t).c_str(), GetFileExInfoStandard, &fa))
-                size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-            if (!DeleteOneFile(t, size, sink)) ok = false;
+            flush();
+            trees.emplace_back();
+            WalkDelete(t.path, sink, queue, trees.back());
+            FinishPart(trees.back(), sink);
         }
     }
-    return ok ? 0 : 8;
+    flush();
+    queue.Close();
+    for (auto& t : pool) t.join();
+
+    for (const TreeState& t : trees)
+        if (!t.ok) ok = false;
+    // An interrupted delete is not a complete one.
+    return (ok && !(Cancelled(sink) && !trees.empty())) ? 0 : 8;
 }
 
 } // namespace angelcopy
