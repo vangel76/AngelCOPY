@@ -1308,6 +1308,34 @@ static void TestPathHelpers() {
 
 // ---- folder listings and the shared pool ------------------------------------
 
+// In a case-sensitive folder a listed "Readme" says nothing about "README".
+static void TestListingCaseSensitive() {
+    printf("Folder listing in a case-sensitive folder:\n");
+    std::wstring b = g_root + L"\\listcase";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst"});
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + b + L"\\dst\" enable");
+    std::vector<std::wstring> sel;
+    for (const wchar_t* n : {L"README", L"b", L"c", L"d"}) {
+        sel.push_back(b + L"\\src\\" + n);
+        WriteFileText(sel.back(), "text", 0);
+    }
+    CopyFileW(sel[0].c_str(), (b + L"\\dst\\Readme").c_str(), FALSE);
+    if (Exists(b + L"\\dst\\README")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        Counts c;
+        RunPlan(Operation::Copy, b + L"\\dst", sel, c);
+        check(c.files == 4 && c.skips == 0 && Exists(b + L"\\dst\\README") &&
+                  Exists(b + L"\\dst\\Readme"),
+              "the other spelling is not taken for the file");
+    }
+    DirListing stop(b + L"\\src", 4, [] { return true; });
+    DirListing::Entry e;
+    check(!stop.Find(b + L"\\src\\b", e), "a cancelled listing finds nothing");
+    RmTree(b);
+}
+
 static void TestDirListing() {
     printf("Folder listing gives the same verdicts as single queries:\n");
     std::wstring b = g_root + L"\\listing";
@@ -1350,7 +1378,8 @@ static void TestDirListing() {
         differ += ClassifyFile(&gone, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, e) != want;
     }
     check(differ == 0, "all four classes, umlauts, a folder, a short name");
-    check(seen[0] > 20 && seen[1] > 5 && seen[2] > 20 && seen[3] > 20 && hits >= 226,
+    // Other spellings are not answered from the listing: 150 exact names exist.
+    check(seen[0] > 20 && seen[1] > 5 && seen[2] > 20 && seen[3] > 20 && hits >= 151,
           "  every class occurs and the listing was used");
     // Files that appear after the listing was read must still be found.
     WriteFileText(D + names[0], text[0], 0);
@@ -1432,6 +1461,19 @@ static void TestJobOrder() {
               SizeOf(b + L"\\x\\n - Copy\\f") == (40ull << 20) &&
               ReadText(b + L"\\x\\n\\f") == "newer";
     check(ok, "a folder is copied before another item overwrites it");
+
+    // The same, with the first folder named through a junction.
+    RmTree(b);
+    MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\links", b + L"\\x\\n", b + L"\\y\\n"});
+    WriteFilled(b + L"\\x\\n\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\f", "newer", 0);
+    Shell(L"mklink /J \"" + b + L"\\links\\backup\" \"" + b + L"\\x\\n\"");
+    Counts j;
+    check(RunPlan(Operation::Copy, b + L"\\x", {b + L"\\links\\backup", b + L"\\y\\n"}, j) == 1 &&
+              SizeOf(b + L"\\x\\backup\\f") == (40ull << 20) &&
+              ReadText(b + L"\\x\\n\\f") == "newer",
+          "  also if a junction names what is overwritten");
+    Shell(L"rd \"" + b + L"\\links\\backup\"");
     RmTree(b);
 }
 
@@ -1474,6 +1516,7 @@ int wmain() {
     TestLinkRoot();
     TestReadonlyDirs();
     TestDirListing();
+    TestListingCaseSensitive();
     TestManyJobs();
     TestJobOrder();
     TestLinkRenameWithExclusions();

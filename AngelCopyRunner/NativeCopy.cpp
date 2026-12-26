@@ -249,7 +249,8 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
             // folder falls back to single queries.
             if (!dstFresh) {
                 if (!listing)
-                    listing = std::make_shared<DirListing>(dstDir, run.size());
+                    listing = std::make_shared<DirListing>(
+                        dstDir, run.size(), [&sink] { return Cancelled(sink); });
                 for (Item& it : run) it.listing = listing;
             }
             job.pending.fetch_add(1);
@@ -777,6 +778,8 @@ void RunItem(Item& it, Conflict policy, BigFiles& bigs, std::atomic<bool>& anyEr
             return;
         }
     }
+    it.listing.reset(); // a big file waits long; it needs no listing any more
+    if (Cancelled(sink)) return;
     if (it.selected && it.size >= kBigFileBytes) {
         bigs.Add(std::move(it));
         return;
@@ -817,6 +820,11 @@ void RunTogether(Operation op, const RoboJob* jobs, size_t count, Conflict polic
             }
         });
 
+    // Jobs that put selected files into the same folder share its listing.
+    std::unordered_map<std::wstring, size_t> wanted;
+    for (size_t i = 0; i < count; ++i)
+        if (!jobs[i].files.empty()) wanted[jobs[i].dstDir] += jobs[i].files.size();
+    std::unordered_map<std::wstring, std::shared_ptr<DirListing>> listings;
     std::wstring parentMade;
     for (size_t i = 0; i < count && !Cancelled(userSink); ++i) {
         const RoboJob& job = jobs[i];
@@ -876,7 +884,11 @@ void RunTogether(Operation op, const RoboJob* jobs, size_t count, Conflict polic
         } else {
             // Loose files into dstDir (which may not exist yet).
             CreateDirDeep(job.dstDir);
-            auto listing = std::make_shared<DirListing>(job.dstDir, job.files.size());
+            auto& listing = listings[job.dstDir];
+            if (!listing)
+                listing = std::make_shared<DirListing>(
+                    job.dstDir, wanted[job.dstDir],
+                    [&userSink] { return Cancelled(userSink); });
             std::vector<Item> chunk;
             for (size_t f = 0; f < job.files.size(); ++f) {
                 Item it{JoinPath(job.srcDir, job.files[f]),
@@ -906,45 +918,6 @@ void RunTogether(Operation op, const RoboJob* jobs, size_t count, Conflict polic
         else if (!Cancelled(userSink)) anyError = true;
         FinishPart(*it.job);
     }
-}
-
-// Does one job read what another one writes or moves away? Then the order of
-// the selection matters and they must run one after the other.
-bool JobsInteract(Operation op, const std::vector<RoboJob>& jobs) {
-    using acutil::LowerCopy;
-    if (jobs.size() < 2) return false;
-    std::unordered_map<std::wstring, size_t> written, moved; // path -> job
-    for (size_t i = 0; i < jobs.size(); ++i) {
-        const RoboJob& j = jobs[i];
-        if (j.files.empty()) {
-            written.emplace(LowerCopy(j.dstDir), i);
-            if (op == Operation::Move) moved.emplace(LowerCopy(j.srcDir), i);
-        }
-        for (size_t f = 0; f < j.files.size(); ++f)
-            written.emplace(LowerCopy(JoinPath(j.dstDir, f < j.dstNames.size()
-                                                            ? j.dstNames[f]
-                                                            : j.files[f])), i);
-    }
-    auto hit = [&](std::wstring p, size_t self) { // p itself or a folder above it
-        for (p = LowerCopy(p);;) {
-            for (const auto* set : {&written, &moved}) {
-                auto it = set->find(p);
-                if (it != set->end() && it->second != self) return true;
-            }
-            const size_t cut = p.find_last_of(L'\\');
-            if (cut == std::wstring::npos) return false;
-            p.resize(cut);
-        }
-    };
-    for (size_t i = 0; i < jobs.size(); ++i) {
-        if (jobs[i].files.empty()) { if (hit(jobs[i].srcDir, i)) return true; continue; }
-        if (hit(jobs[i].srcDir, i)) return true;
-        for (const auto& f : jobs[i].files) {
-            auto it = written.find(LowerCopy(JoinPath(jobs[i].srcDir, f)));
-            if (it != written.end() && it->second != i) return true;
-        }
-    }
-    return false;
 }
 
 } // namespace

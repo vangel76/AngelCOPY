@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -75,6 +76,10 @@ std::vector<RoboJob> PlanJobs(Operation op,
 // one unseen, and a move then deleted both originals. The later one becomes
 // "name (2)".
 void KeepSameNamesApart(std::vector<RoboJob>& jobs);
+
+// Does one job write or move away what another one reads? Then they must run
+// one after the other, in the order of the plan.
+bool JobsInteract(Operation op, const std::vector<RoboJob>& jobs);
 
 // Plans that would destroy data or never end. Checked before anything is
 // touched; links, subst drives and mount points are resolved for it. One
@@ -176,8 +181,10 @@ public:
     // `wanted` = how many files will be looked up. Reading a folder of 200000
     // files to look up ten is a loss, so the listing gives up when it finds far
     // more entries than that; for fewer than kMinWanted it is not even tried.
-    DirListing(std::wstring dir, size_t wanted)
-        : dir_(std::move(dir)), wanted_(wanted) {}
+    // `cancelled` (optional) stops a long enumeration; nothing is found then.
+    DirListing(std::wstring dir, size_t wanted,
+               std::function<bool()> cancelled = nullptr)
+        : dir_(std::move(dir)), wanted_(wanted), cancelled_(std::move(cancelled)) {}
     // Only a file's entry in ordinary form is returned: links go the slow way.
     bool Find(const std::wstring& path, Entry& e);
 
@@ -187,8 +194,11 @@ private:
     void Read();
     std::wstring dir_;
     size_t wanted_;
+    std::function<bool()> cancelled_;
     std::once_flag once_;
-    std::unordered_map<std::wstring, Entry> entries_; // keyed by folded name
+    // Keyed by the exact name. A spelling that differs is asked for by name:
+    // only the disk knows whether the folder tells the two apart.
+    std::unordered_map<std::wstring, Entry> entries_;
 };
 
 // ClassifyFile, answered from the destination folder's listing if possible.

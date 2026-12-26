@@ -363,6 +363,52 @@ void KeepSameNamesApart(std::vector<RoboJob>& jobs) {
     }
 }
 
+// Compared by where the folders really are: a junction can name a source that
+// another job writes to.
+bool JobsInteract(Operation op, const std::vector<RoboJob>& jobs) {
+    if (jobs.size() < 2) return false;
+    for (const RoboJob& j : jobs)
+        if (j.viaLink) return true; // it has to run before its folder
+    DirKeys keys;
+    using Paths = std::unordered_multimap<std::wstring, size_t>; // key -> job
+    Paths read, written;
+    // A drive root ends in a separator; the walk up below compares without one.
+    auto bare = [](std::wstring k) {
+        while (!k.empty() && k.back() == L'\\') k.pop_back();
+        return k;
+    };
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const RoboJob& j = jobs[i];
+        const std::wstring s = keys.Of(j.srcDir), d = keys.Of(j.dstDir);
+        if (j.files.empty()) {
+            read.emplace(bare(s), i);
+            written.emplace(bare(d), i);
+        }
+        for (size_t f = 0; f < j.files.size(); ++f) {
+            read.emplace(LowerCopy(JoinPath(s, j.files[f])), i);
+            written.emplace(LowerCopy(JoinPath(d, TargetName(j, f))), i);
+        }
+    }
+    if (op == Operation::Move) // taking away changes the source, too
+        written.insert(read.begin(), read.end());
+    // Is `k`, or a folder above it, another job's entry in `m`?
+    auto touches = [](const Paths& m, std::wstring k, size_t self) {
+        for (;;) {
+            const auto range = m.equal_range(k);
+            for (auto it = range.first; it != range.second; ++it)
+                if (it->second != self) return true;
+            const size_t cut = k.find_last_of(L'\\');
+            if (cut == std::wstring::npos) return false;
+            k.resize(cut);
+        }
+    };
+    for (const auto& e : read)
+        if (touches(written, e.first, e.second)) return true;
+    for (const auto& e : written)
+        if (touches(read, e.first, e.second)) return true;
+    return false;
+}
+
 PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror) {
     DirKeys keys;
     std::vector<std::wstring> srcKeys, dstKeys;
@@ -493,9 +539,12 @@ void DirListing::Read() {
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-        if (entries_.size() >= limit) { entries_.clear(); break; }
+        if (entries_.size() >= limit || (cancelled_ && cancelled_())) {
+            entries_.clear();
+            break;
+        }
         entries_.emplace(
-            LowerCopy(fd.cFileName),
+            fd.cFileName,
             Entry{fd.dwFileAttributes,
                   ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow,
                   fd.ftLastWriteTime});
@@ -506,7 +555,7 @@ void DirListing::Read() {
 bool DirListing::Find(const std::wstring& path, Entry& e) {
     std::call_once(once_, [this] { Read(); });
     if (entries_.empty()) return false;
-    auto it = entries_.find(LowerCopy(path.substr(path.find_last_of(L'\\') + 1)));
+    auto it = entries_.find(path.substr(path.find_last_of(L'\\') + 1));
     if (it == entries_.end()) return false;
     e = it->second;
     return true;
@@ -585,10 +634,9 @@ using ScanQueue = BatchQueue<ScanFileItem>;
 constexpr size_t kScanBatchFiles = 256;
 
 // Hand one destination folder's files to the pool.
-void PushForScan(std::vector<ScanFileItem>& files, const std::wstring& dstDir,
-                 ScanQueue& queue) {
+void PushForScan(std::vector<ScanFileItem>& files,
+                 std::shared_ptr<DirListing> listing, ScanQueue& queue) {
     if (files.empty()) return;
-    auto listing = std::make_shared<DirListing>(dstDir, files.size());
     std::vector<ScanFileItem> batch;
     for (auto& f : files) {
         f.listing = listing;
@@ -597,6 +645,10 @@ void PushForScan(std::vector<ScanFileItem>& files, const std::wstring& dstDir,
     }
     if (!batch.empty()) queue.Push(std::move(batch));
     files = {};
+}
+
+std::function<bool()> Stop(const ScanProgress* prog) {
+    return [prog] { return prog && prog->cancel.load(std::memory_order_relaxed) != 0; };
 }
 
 // Walk one tree, pushing per-directory batches of files that still need the
@@ -643,7 +695,8 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    PushForScan(files, dstDir, queue);
+    PushForScan(files,
+                std::make_shared<DirListing>(dstDir, files.size(), Stop(prog)), queue);
     for (const std::wstring& name : subdirs) {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) return;
         std::wstring dst = acutil::JoinPath(dstDir, name);
@@ -705,6 +758,12 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs, ScanProgress* prog) {
                 }
         });
 
+    // Jobs that put selected files into the same folder share its listing.
+    std::unordered_map<std::wstring, size_t> wanted;
+    for (const RoboJob& job : jobs)
+        if (!job.files.empty()) wanted[job.dstDir] += job.files.size();
+    std::unordered_map<std::wstring, std::shared_ptr<DirListing>> listings;
+
     for (const RoboJob& job : jobs) {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (job.files.empty()) {
@@ -724,7 +783,11 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs, ScanProgress* prog) {
                     acutil::JoinPath(job.dstDir, TargetName(job, i)), 0, {},
                     nullptr, true});
             }
-            PushForScan(files, job.dstDir, queue);
+            auto& listing = listings[job.dstDir];
+            if (!listing)
+                listing = std::make_shared<DirListing>(job.dstDir, wanted[job.dstDir],
+                                                       Stop(prog));
+            PushForScan(files, listing, queue);
         }
     }
 
@@ -807,7 +870,7 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
     if (h == INVALID_HANDLE_VALUE) return;
     // The source twin is read whole, not entry by entry. Its size is unknown
     // here, but the copy walk has just read it as well, so no limit applies.
-    DirListing source(srcDir, SIZE_MAX / 16);
+    DirListing source(srcDir, SIZE_MAX / 16, Stop(prog));
     do {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
