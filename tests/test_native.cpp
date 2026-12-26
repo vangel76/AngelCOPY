@@ -1240,7 +1240,7 @@ static void TestSelectedLinkWithContents() {
     printf("A junction selected together with what is behind it:\n");
     std::wstring b = g_root + L"\\linkplus";
     const std::wstring a = b + L"\\a", j = a + L"\\j";
-    for (int order = 0; order < 4; ++order) {
+    for (int order = 0; order < 5; ++order) {
         RmTree(b);
         MakeDirs({b, a, b + L"\\t", b + L"\\t\\sub", b + L"\\dst"});
         WriteFileText(b + L"\\t\\f.txt", "f", 0);
@@ -1249,6 +1249,8 @@ static void TestSelectedLinkWithContents() {
         std::vector<std::wstring> sel = {j, j + L"\\f.txt", j + L"\\sub"};
         if (order & 1) sel = {j + L"\\sub", j + L"\\f.txt", j};
         if (order & 2) sel.push_back(a); // the folder holding the link, too
+        if (order == 4) // the same, spelled differently
+            sel = {j, b + L"\\A\\J\\f.txt", b + L"\\a\\J\\SUB", b + L"\\A\\j"};
         Counts c;
         int rc = RunPlan(Operation::Move, b + L"\\dst", sel, c);
         check(rc == 1 && c.errors == 0 && ReadText(b + L"\\dst\\f.txt") == "f" &&
@@ -1256,10 +1258,34 @@ static void TestSelectedLinkWithContents() {
               order == 0   ? "everything arrives, link first"
               : order == 1 ? "  link last"
               : order == 2 ? "  link first, with its parent"
-                           : "  link last, with its parent");
+              : order == 3 ? "  link last, with its parent"
+                           : "  other spellings, the link listed twice");
         Shell(L"rd \"" + b + L"\\dst\\j\"");
         Shell(L"rd \"" + b + L"\\dst\\a\\j\"");
         Shell(L"rd \"" + j + L"\"");
+    }
+    RmTree(b);
+}
+
+// Only the disk can tell whether two spellings are one folder.
+static void TestSelectionSpelling() {
+    printf("Selected paths spelled in another case:\n");
+    std::wstring b = g_root + L"\\spelling", cs = b + L"\\cs";
+    RmTree(b);
+    MakeDirs({b, b + L"\\Dir", cs, b + L"\\dst"});
+    WriteFileText(b + L"\\Dir\\f.txt", "f", 0);
+    check(PlanJobs(Operation::Move, b + L"\\dst", {b + L"\\Dir", b + L"\\dir\\F.TXT"})
+                  .size() == 1,
+          "a folder takes along what is spelled differently");
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + cs + L"\" enable");
+    MakeDirs({cs + L"\\D", cs + L"\\d"});
+    WriteFileText(cs + L"\\d\\f.txt", "f", 0);
+    if (Exists(cs + L"\\D\\f.txt")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        check(PlanJobs(Operation::Move, b + L"\\dst", {cs + L"\\D", cs + L"\\d\\f.txt"})
+                      .size() == 2,
+              "  but not from a folder that only looks alike");
     }
     RmTree(b);
 }
@@ -1635,6 +1661,7 @@ int wmain() {
     TestNestedSelection();
     TestNestedThroughLink();
     TestSelectedLinkWithContents();
+    TestSelectionSpelling();
     TestSelectedInsideExcluded();
     TestTwinParentLinks();
     TestUnknownSourceRoot();

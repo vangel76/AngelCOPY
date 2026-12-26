@@ -122,15 +122,37 @@ bool IsLink(const std::wstring& path) {
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
 }
 
+// Selected paths, found again under any spelling the disk takes for the same
+// entry: "C:\J\f.txt" lies in a selected "c:\j".
+class SelectedPaths {
+public:
+    bool has(const std::wstring& path) const {
+        auto it = byKey_.find(LowerCopy(path));
+        if (it != byKey_.end())
+            for (const auto& s : it->second)
+                if (acutil::SameEntry(s, path)) return true;
+        return false;
+    }
+    // False if it was there already.
+    bool add(const std::wstring& path) {
+        if (has(path)) return false;
+        byKey_[LowerCopy(path)].push_back(path);
+        return true;
+    }
+
+private:
+    std::unordered_map<std::wstring, std::vector<std::wstring>> byKey_;
+};
+
 // Search results can offer a folder together with something inside it. A move
 // takes the inner item along with its folder, so its own job would only find
 // its source gone. Two exceptions keep the job and run it first: the folder's
 // move does not reach the item (a link or an excluded folder lies between), or
 // the item is reached through a selected link, which must not move away first.
 void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
-    std::unordered_set<std::wstring> moved, links;
+    SelectedPaths moved, links;
     for (const RoboJob& j : jobs)
-        if (j.files.empty()) (IsLink(j.srcDir) ? links : moved).insert(j.srcDir);
+        if (j.files.empty()) (IsLink(j.srcDir) ? links : moved).add(j.srcDir);
     enum class Reach { Outside, TakenAlong, First };
     // Is a move never going to walk into `p`?
     auto closed = [](const std::wstring& p) {
@@ -140,12 +162,12 @@ void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
         std::vector<std::wstring> between;
         bool throughLink = false;
         for (;;) {
-            if (moved.count(p)) {
+            if (moved.has(p)) {
                 for (const auto& d : between)
                     if (closed(d)) return Reach::First;
                 return Reach::TakenAlong;
             }
-            if (links.count(p)) throughLink = true;
+            if (links.has(p)) throughLink = true;
             between.push_back(p);
             const std::wstring up = ParentDir(p);
             if (up.size() >= p.size())
@@ -193,15 +215,15 @@ std::vector<RoboJob> PlanJobs(Operation op,
     // parent dir -> index into `jobs` for grouped loose files. Exact spelling:
     // in a case-sensitive folder "A" and "a" are two parents.
     std::map<std::wstring, size_t> fileGroups;
-    std::unordered_set<std::wstring> seen;
+    SelectedPaths seen;
     const bool isCopy = (op == Operation::Copy);
 
     for (const auto& raw : sources) {
         std::wstring src = StripTrailingSep(raw);
         if (src.empty()) continue;
-        // Listed twice. Compared exactly: in a case-sensitive folder "README" and
-        // "readme" are two files.
-        if (!seen.insert(src).second) continue;
+        // Listed twice. In a case-sensitive folder "README" and "readme" are two
+        // files, so another spelling alone does not make it the same.
+        if (!seen.add(src)) continue;
 
         if (IsDirectory(src)) {
             // Whole-tree copy: C:\a\sub  ->  dest\sub

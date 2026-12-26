@@ -79,6 +79,33 @@ inline std::wstring LowerCopy(std::wstring s) {
     return s;
 }
 
+// The name of an entry as the disk stores it, empty if it cannot be read.
+inline std::wstring StoredName(const std::wstring& path) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(ExtLongPath(path).c_str(), FindExInfoBasic, &fd,
+                                FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    FindClose(h);
+    return fd.cFileName;
+}
+
+// Do two paths that differ only in case name the same entry? In a
+// case-sensitive folder they do not, and only the disk knows: compare the names
+// it stores for the parts that differ. Equal spellings cost no query.
+inline bool SameEntry(const std::wstring& a, const std::wstring& b) {
+    const bool unc = a.rfind(L"\\\\", 0) == 0;
+    size_t from = 0, part = 0;
+    for (size_t end; from < a.size(); from = end + 1, ++part) {
+        end = a.find(L'\\', from);
+        if (end == std::wstring::npos) end = a.size();
+        if (a.compare(from, end - from, b, from, end - from) == 0) continue;
+        if (unc ? part < 4 : part == 0) continue; // server, share, drive letter
+        const std::wstring name = StoredName(a.substr(0, end));
+        if (name.empty() || name != StoredName(b.substr(0, end))) return false;
+    }
+    return true;
+}
+
 // The OS's localized message for a Win32 error, trailing CR/LF/space trimmed.
 inline std::wstring WinErrText(DWORD err) {
     wchar_t* msg = nullptr;
