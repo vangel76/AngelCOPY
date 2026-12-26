@@ -21,6 +21,7 @@
 
 #include "Robocopy.h"
 #include "NativeCopy.h"
+#include "Mirror.h"
 #include "ProgressUI.h"
 #include "ConflictUI.h"
 #include "CompareUI.h"
@@ -177,6 +178,25 @@ bool ConsoleDeleteOptIn() {
     return GetEnvironmentVariableW(L"ANGELCOPY_CONFIRM_DELETE", nullptr, 0) != 0;
 }
 
+// Refuse a plan that would destroy data or never end (see CheckJobs).
+bool PlanOk(const std::vector<RoboJob>& jobs, bool mirror, bool consoleMode) {
+    const PlanIssue issue = CheckJobs(jobs, mirror);
+    loc::S id;
+    switch (issue.problem) {
+    case PlanProblem::TargetInsideSource: id = loc::S::PlanTargetInSource; break;
+    case PlanProblem::SourceInsideTarget: id = loc::S::PlanSourceInTarget; break;
+    case PlanProblem::SameTarget:         id = loc::S::PlanSameTarget; break;
+    default: return true;
+    }
+    const std::wstring text = std::wstring(loc::T(id)) + L"\n\n" + issue.path;
+    if (consoleMode)
+        fwprintf(stderr, L"[AngelCOPY] %s\n", text.c_str());
+    else
+        MessageBoxW(nullptr, text.c_str(), L"AngelCOPY",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+    return false;
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -262,6 +282,9 @@ int wmain(int argc, wchar_t** argv) {
 
     std::vector<RoboJob> jobs =
         PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
+    // A mirror keeps the source's names, so it refuses equal ones instead.
+    if (!sync) KeepSameNamesApart(jobs);
+    if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
 
     // GUI runs collect the scan's per-file verdicts, so the copy phase
     // consumes them (SetCarriedClasses below) rather than paying a SECOND
@@ -302,15 +325,20 @@ int wmain(int argc, wchar_t** argv) {
                          delScan.files + delScan.dirs);
                 return 3;
             }
-            int worst = RunJobsConsole(op, jobs, Conflict::Replace);
-            if (worst < 8) {
+            MirrorSteps steps;
+            steps.copy = [&] { return RunJobsConsole(op, jobs, Conflict::Replace); };
+            steps.purge = [](const std::vector<std::wstring>& targets) {
                 DeleteSink sink;
                 sink.onError = [](const std::wstring& m) {
                     fwprintf(stderr, L"[AngelCOPY] %s\n", m.c_str());
                 };
-                int rd = DeleteTargets(extras, sink);
-                if (rd > worst) worst = rd;
-            }
+                return DeleteTargets(targets, sink);
+            };
+            steps.onKept = [](const std::wstring& p) {
+                fwprintf(stderr, L"[AngelCOPY] %s%s\n", p.c_str(),
+                         loc::T(loc::S::MirrorKept));
+            };
+            int worst = RunMirror(jobs, extras, steps);
             return worst >= 8 ? worst : 0;
         }
 

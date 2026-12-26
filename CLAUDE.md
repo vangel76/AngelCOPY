@@ -34,6 +34,10 @@ build.bat                                             REM -> dist\*.dll, *.exe
   accounting) and `tests\test_sync.cpp`
   (`ScanExtras`: lonely dest entries, type mismatches, loose-file jobs never
   purge). Compile each with `Robocopy.cpp` + `Shlwapi.lib`, run, expect ALL PASS.
+- **Mirror end-to-end tests:** `tests\test_mirror.cpp` (`RunMirror`: no purge
+  after a failed copy, re-check against the source, type clashes set aside).
+  Compile with `Mirror.cpp` + `Robocopy.cpp` + `NativeCopy.cpp` + `Delete.cpp`
+  + `Shlwapi.lib`, run, expect ALL PASS.
 - **Native engine unit tests:** `tests\test_native.cpp` (policy matrix on real
   files, tree/empty-dir copy, rename moves + skip-policy leftovers, junction
   safety, big-file ring incl. unaligned tail, read-only overwrite, cancel,
@@ -156,6 +160,20 @@ build.bat                                             REM -> dist\*.dll, *.exe
     bearing order: **copy first, purge second, and never purge if the copy
     returned >= 8** — a failed copy must not delete the destination's only copy
     of anything. A cancel between phases leaves a superset of the source: safe.
+    - **`RunMirror` (Mirror.cpp) is the one implementation**, used by the
+      dialog, the console and `tests\test_mirror.cpp`. Right before the purge it
+      checks every confirmed extra against the source again and only deletes what
+      is provably absent (`IsAbsent`: FILE_NOT_FOUND / PATH_NOT_FOUND, source
+      root still there). Any other error means "unknown", never "missing".
+    - **Type clashes** (file here, folder there) block the copy, and deleting
+      them first would break "copy first". They are renamed to
+      `<name>.angelcopy-old-N`, purged after a clean copy, renamed back otherwise.
+    - **Every reported error fails the run** (`RunNativeJobs` wraps the sink), so
+      a new error path cannot forget to block the purge.
+    - `CheckJobs` refuses plans before anything is touched: destination inside
+      the source, a mirror source inside a purged folder, two mirror sources with
+      one destination. It compares resolved paths, not file IDs: a cloned backup
+      disk has the same volume serial and IDs as its original.
     - **Unreal preset (directory exclusions):** a `.uproject` in a whole-tree
       source is detected (`IsUnrealProject`); the GUI offers to skip
       `DerivedDataCache`/`Intermediate`/`Saved`/`Binaries` (`AskUnrealPreset`,
@@ -480,11 +498,23 @@ build.bat                                             REM -> dist\*.dll, *.exe
   loose-file stat in `RunNativeJobs`, and the rename probes. Regression:
   `tests\test_native.cpp` "Long paths" — note it needs a long SOURCE ROOT, not
   just a deep tree, to exercise `IsDirectory`.
-- **Recursion is depth-capped (`kMaxDepth`/`kMaxWalkDepth`/`kMaxScanDepth` = 900)**
-  in every walker. `\\?\` paths allow thousands of nesting levels; without the
+- **Recursion is depth-capped in every walker** (`kMaxTreeDepth` = 512 for scan,
+  copy and extras; `kMaxDepth` = 900 in the deleter). Measured: the copy walk
+  uses ~1.2 KB of stack per level and overflowed near level 870, so 900 was no
+  protection there. `\\?\` paths allow thousands of nesting levels; without the
   cap a crafted deep tree overflows the ~1 MB stack and crashes mid-operation.
   The mirror-extras walk stops WITHOUT emitting extras at the cap — an unscanned
   level must never have its destination entries deleted as "missing".
+- **Join paths with `acutil::JoinPath`, never `dir + L"\\" + name`.** A drive
+  root already ends in a separator, and behind `\\?\` a doubled one is an invalid
+  name: transfers from and to "X:\" copied nothing. `ExtLongPath` collapses
+  doubles as a safety net.
+- **`KeepSameNamesApart` runs after `PlanJobs` for copy and move**: no two items
+  of one run may share a destination path, or the later one overwrites the
+  earlier one without a conflict prompt (the scan runs before either exists).
+- **A selected junction/symlink is a source root like any other for a copy, but
+  not for a move.** The files belong to the link's target: a move that cannot
+  rename the link copies them and removes the link only.
 - **Every command-line argument to the runner is quoted with `QuoteArg`**
   (Common.cpp), which doubles a trailing run of backslashes. A drive-root target
   ("D:\") otherwise becomes `"D:\"`, whose `\"` is an escaped quote that merges

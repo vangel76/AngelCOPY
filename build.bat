@@ -33,7 +33,7 @@ rem MSVC reads the sources in the local ANSI codepage and mangles the umlauts.
 echo [AngelCOPY] Compiling AngelCopyRunner.exe ...
 cl /nologo /std:c++17 /EHsc /W4 /O2 /utf-8 /DUNICODE /D_UNICODE /Fo:build\ ^
    AngelCopyRunner\main.cpp AngelCopyRunner\Robocopy.cpp ^
-   AngelCopyRunner\NativeCopy.cpp ^
+   AngelCopyRunner\NativeCopy.cpp AngelCopyRunner\Mirror.cpp ^
    AngelCopyRunner\ProgressUI.cpp AngelCopyRunner\ConflictUI.cpp ^
    AngelCopyRunner\CompareUI.cpp ^
    AngelCopyRunner\ConfirmUI.cpp AngelCopyRunner\Delete.cpp ^

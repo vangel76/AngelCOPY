@@ -24,6 +24,12 @@ struct ScanProgress {
 
 enum class Operation { Copy, Move };
 
+// Recursion cap shared by the scan, the copy walk and the mirror's extras walk
+// (they must agree, or totals and copy drift apart). Measured: the copy walk
+// needs about 1.2 KB of stack per level and overflowed the 1 MB stack near
+// level 870, so the former cap of 900 crashed instead of reporting an error.
+constexpr int kMaxTreeDepth = 512;
+
 // What to do about destination files that already exist and differ.
 enum class Conflict {
     Replace,        // robocopy default: overwrite anything that differs
@@ -59,6 +65,36 @@ std::vector<RoboJob> PlanJobs(Operation op,
                               const std::wstring& destDir,
                               const std::vector<std::wstring>& sources,
                               const std::wstring& copyWord = L"Copy");
+
+// Copy/move only: items from different folders may carry the same name (search
+// results, several drives). Without this the later one overwrote the earlier
+// one unseen, and a move then deleted both originals. The later one becomes
+// "name (2)".
+void KeepSameNamesApart(std::vector<RoboJob>& jobs);
+
+// Plans that would destroy data or never end. Checked before anything is
+// touched; links, subst drives and mount points are resolved for it. One
+// server reached under two names is not recognised as the same folder.
+enum class PlanProblem {
+    None,
+    TargetInsideSource, // the destination is the source folder or inside it
+    SourceInsideTarget, // mirror: the purge would delete its own source
+    SameTarget,         // mirror: two sources share one destination
+};
+struct PlanIssue {
+    PlanProblem problem = PlanProblem::None;
+    std::wstring path; // the folder or file to name in the message
+};
+PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror);
+
+// Windows' own entries in the root of a drive or drive share ("System Volume Information",
+// recycle bin, page file): unreadable or meaningless as a copy. Skipped by the
+// scan, the copy walk and the extras walk alike when a whole drive is copied.
+bool SkipsAtRoot(const std::wstring& srcDir, const wchar_t* name);
+
+// True only if the entry is provably not there. Any other error (access
+// denied, connection lost) returns false.
+bool IsAbsent(const std::wstring& path);
 
 // How the engine will treat a source file given what's at the destination.
 // Public because the native engine (NativeCopy.cpp) must make the exact same

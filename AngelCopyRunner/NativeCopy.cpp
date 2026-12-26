@@ -3,6 +3,7 @@
 #include "../shared/Util.h"
 
 #include <windows.h>
+#include <shlwapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -16,9 +17,6 @@ namespace {
 constexpr unsigned long long kBigFileBytes = 32ull << 20; // ring threshold
 constexpr DWORD  kRingChunk = 8u << 20;                   // 8 MiB
 constexpr int    kRingDepth = 8;                          // QD8
-// Recursion cap: a pathologically deep source tree (\\?\ allows thousands of
-// levels) must not overflow the ~1 MB stack. Matches Robocopy/Delete.
-constexpr int    kMaxWalkDepth = 900;
 constexpr size_t kChunkFiles = 256;  // dir-shard split so flat dirs parallelize
 constexpr int    kRetries = 2;       // matches the old /R:2
 constexpr DWORD  kRetryWaitMs = 2000; // matches the old /W:2
@@ -63,8 +61,12 @@ void CreateDirDeep(const std::wstring& dir) {
 
 std::wstring ParentOf(const std::wstring& p) {
     size_t cut = p.find_last_of(L'\\');
-    return cut == std::wstring::npos ? p : p.substr(0, cut);
+    if (cut == std::wstring::npos) return p;
+    if (cut == 2 && p[1] == L':') ++cut; // "X:\" — "X:" is not a folder
+    return p.substr(0, cut);
 }
+
+using acutil::JoinPath;
 
 // Localized OS error text; canonical implementation in shared\Util.h.
 std::wstring WinErrText(DWORD err) { return acutil::WinErrText(err); }
@@ -128,7 +130,7 @@ bool DecideSkip(Item& it, FileClass fc, Conflict policy) {
             case FileAction::Skip:      return true;
             case FileAction::Overwrite: return false;
             case FileAction::Rename:
-                it.dst = ParentOf(it.dst) + L"\\" + d.newName;
+                it.dst = JoinPath(ParentOf(it.dst), d.newName);
                 it.noReplace = true;
                 return false;
             }
@@ -150,6 +152,13 @@ struct Plan {
 // Streaming walker->pool queue; see BatchQueue.h for why it streams.
 using ChunkQueue = BatchQueue<Item>;
 
+// False for a link (junction, symlink) and for the root of a drive or share.
+bool HasOrdinaryDirAttributes(const std::wstring& dir) {
+    if (PathIsRootW(dir.c_str())) return false;
+    DWORD a = GetFileAttributesW(ExtPath(dir).c_str());
+    return a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
 // Streaming walk mirroring ScanTree exactly (reparse points skipped — the old
 // /XJ — so outcomes match the scan's totals). Creates destination dirs on the
 // way down (CreateDirectoryEx copies the source dir's attributes), reports
@@ -162,7 +171,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
                 std::vector<Item>& bigs, std::vector<std::wstring>& dirsPost,
                 int depth = 0) {
     if (Cancelled(sink)) return;
-    if (depth >= kMaxWalkDepth) {
+    if (depth >= kMaxTreeDepth) {
         ReportError(sink, srcDir, ERROR_STACK_OVERFLOW);
         return;
     }
@@ -177,20 +186,28 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
     // one dropped its whole subtree from the transfer. A directory that is
     // there after all is taken as existing, never reported.
     const std::wstring xsDir = ExtPath(srcDir), xdDir = ExtPath(dstDir);
+    // CreateDirectoryEx clones its template. For a selected junction that made
+    // the destination a link back to the original instead of a folder, and a
+    // drive root would pass on its hidden + system attributes.
+    const bool plainDir = depth == 0 && !HasOrdinaryDirAttributes(srcDir);
     for (int attempt = 0;; ++attempt) {
-        if (CreateDirectoryExW(xsDir.c_str(), xdDir.c_str(), nullptr)) break;
-        DWORD err = GetLastError();
+        if (!plainDir &&
+            CreateDirectoryExW(xsDir.c_str(), xdDir.c_str(), nullptr)) break;
+        DWORD err = plainDir ? ERROR_SUCCESS : GetLastError();
         if (err != ERROR_ALREADY_EXISTS) {
             if (CreateDirectoryW(xdDir.c_str(), nullptr))
                 break; // created via the plain fallback: still fresh
             err = GetLastError();
         }
-        if (err == ERROR_ALREADY_EXISTS) { dstFresh = false; break; }
         DWORD a = GetFileAttributesW(xdDir.c_str());
-        if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
-            dstFresh = false;
-            break;
+        if (a != INVALID_FILE_ATTRIBUTES) {
+            if (a & FILE_ATTRIBUTE_DIRECTORY) { dstFresh = false; break; }
+            // A FILE has the folder's name. Waiting changes nothing, and every
+            // file below would fail one by one.
+            ReportError(sink, dstDir, err);
+            return;
         }
+        if (err == ERROR_ALREADY_EXISTS) { dstFresh = false; break; }
         if (attempt >= kRetries || Cancelled(sink)) {
             ReportError(sink, dstDir, err);
             return; // nothing below can succeed
@@ -208,9 +225,27 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
     // \\?\-prefixed: the copy I/O uses ExtPath, so the walk must too, or a
     // source subtree past MAX_PATH is silently skipped and a short copy is
     // reported as complete. Matches ScanTree in Robocopy.cpp exactly.
-    HANDLE h = FindFirstFileExW(ExtPath(srcDir + L"\\*").c_str(), FindExInfoBasic,
-                                &fd, FindExSearchNameMatch, nullptr, 0);
+    HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD listErr = ERROR_SUCCESS;
+    for (int attempt = 0;; ++attempt) {
+        h = FindFirstFileExW(ExtPath(srcDir + L"\\*").c_str(), FindExInfoBasic,
+                             &fd, FindExSearchNameMatch, nullptr, 0);
+        if (h != INVALID_HANDLE_VALUE) break;
+        listErr = GetLastError();
+        if (listErr == ERROR_FILE_NOT_FOUND || // an empty drive root
+            listErr == ERROR_ACCESS_DENIED || attempt >= kRetries ||
+            Cancelled(sink))
+            break;
+        Sleep(kRetryWaitMs);
+    }
+    // A folder that cannot be listed (completely) is a failure like any file:
+    // unreported, the copy looked complete, a mirror went on to its purge and
+    // a move to its cleanup.
+    if (h == INVALID_HANDLE_VALUE && listErr != ERROR_FILE_NOT_FOUND &&
+        !Cancelled(sink))
+        ReportError(sink, srcDir, listErr);
     if (h != INVALID_HANDLE_VALUE) {
+        listErr = ERROR_NO_MORE_FILES;
         do {
             if (Cancelled(sink)) break;
             if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
@@ -219,9 +254,10 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
             if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
                 IsExcludedDir(fd.cFileName))
                 continue; // /XD: excluded folder — must match ScanTree exactly
+            if (depth == 0 && SkipsAtRoot(srcDir, fd.cFileName)) continue;
 
-            std::wstring src = srcDir + L"\\" + fd.cFileName;
-            std::wstring dst = dstDir + L"\\" + fd.cFileName;
+            std::wstring src = JoinPath(srcDir, fd.cFileName);
+            std::wstring dst = JoinPath(dstDir, fd.cFileName);
 
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 flush(); // keep chunks single-directory
@@ -259,8 +295,9 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
                     if (run.size() >= kChunkFiles) flush();
                 }
             }
-        } while (FindNextFileW(h, &fd));
+        } while (FindNextFileW(h, &fd) || (listErr = GetLastError(), false));
         FindClose(h);
+        if (listErr != ERROR_NO_MORE_FILES) ReportError(sink, srcDir, listErr);
     }
     flush();
     dirsPost.push_back(srcDir);
@@ -270,6 +307,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
 
 struct ProgressCtx {
     const CopySink* sink;
+    unsigned long long size;         // named streams count on top: not our total
     unsigned long long reported = 0; // survives retries: never double-count
 };
 
@@ -277,7 +315,8 @@ DWORD CALLBACK CopyProgress(LARGE_INTEGER /*total*/, LARGE_INTEGER transferred,
                             LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD,
                             HANDLE, HANDLE, LPVOID param) {
     ProgressCtx* c = (ProgressCtx*)param;
-    unsigned long long t = (unsigned long long)transferred.QuadPart;
+    unsigned long long t =
+        std::min<unsigned long long>(transferred.QuadPart, c->size);
     if (t > c->reported) {
         if (c->sink->onBytes) c->sink->onBytes(t - c->reported);
         c->reported = t;
@@ -290,7 +329,7 @@ DWORD CALLBACK CopyProgress(LARGE_INTEGER /*total*/, LARGE_INTEGER transferred,
 // locked file kRetries times; clears a read-only destination once (robocopy
 // overwrites those too). Returns false on failure or cancel.
 bool CopyOneFile(const Item& it, const CopySink& sink) {
-    ProgressCtx ctx{&sink};
+    ProgressCtx ctx{&sink, it.size};
     bool clearedRo = false;
     // Prefix once: 16 workers rebuilding these on every retry iteration was
     // pure allocator churn on the hottest path.
@@ -311,6 +350,11 @@ bool CopyOneFile(const Item& it, const CopySink& sink) {
         }
         if (err == ERROR_ACCESS_DENIED && !clearedRo) {
             DWORD a = GetFileAttributesW(xd.c_str());
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY)) {
+                // A folder has the file's name: retrying can't help.
+                ReportError(sink, it.dst, ERROR_ALREADY_EXISTS);
+                return false;
+            }
             if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
                 SetFileAttributesW(xd.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
                 clearedRo = true;
@@ -334,6 +378,20 @@ bool DeleteSourceFile(const std::wstring& src) {
         return DeleteFileW(xs.c_str()) != 0;
     }
     return false;
+}
+
+// Remove an emptied source folder after a move. Fails harmlessly while skipped
+// or failed files are still in it. RemoveDirectory refuses read-only folders
+// (photo imports and unpacked archives are full of them); the attribute is put
+// back if the folder stays.
+void RemoveSourceDir(const std::wstring& dir) {
+    const std::wstring x = ExtPath(dir);
+    if (RemoveDirectoryW(x.c_str()) || GetLastError() != ERROR_ACCESS_DENIED)
+        return;
+    const DWORD a = GetFileAttributesW(x.c_str());
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_READONLY)) return;
+    SetFileAttributesW(x.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
+    if (!RemoveDirectoryW(x.c_str())) SetFileAttributesW(x.c_str(), a);
 }
 
 // ---- big files: unbuffered overlapped ring --------------------------------
@@ -513,11 +571,27 @@ bool IsRemotePath(const std::wstring& p) {
     return false;
 }
 
+// Anything beside the main data stream (a download's Zone.Identifier, macOS
+// metadata, tags)?
+bool HasNamedStreams(const std::wstring& path) {
+    WIN32_FIND_STREAM_DATA sd;
+    HANDLE h = FindFirstStreamW(ExtPath(path).c_str(), FindStreamInfoStandard, &sd, 0);
+    if (h == INVALID_HANDLE_VALUE) return false; // none, or no stream support
+    bool named = false;
+    do named = wcscmp(sd.cStreamName, L"::$DATA") != 0;
+    while (!named && FindNextStreamW(h, &sd));
+    FindClose(h);
+    return named;
+}
+
 // Big file with ring, falling back to CopyFileEx when the unbuffered open is
 // refused (some filters/shares dislike FILE_FLAG_NO_BUFFERING).
 bool CopyOneBig(const Item& it, const CopySink& sink) {
     if (IsRemotePath(it.src) || IsRemotePath(it.dst))
         return CopyOneFile(it, sink); // see IsRemotePath: measured, not a guess
+    // The ring copies the main stream only; CopyFileEx carries them all, as it
+    // does for every small file.
+    if (HasNamedStreams(it.src)) return CopyOneFile(it, sink);
     DWORD e = RingCopyFile(it, sink);
     if (e == 0) return true;
     if (e == ERROR_REQUEST_ABORTED) return false;
@@ -541,7 +615,8 @@ bool MoveOneFile(const Item& it, const CopySink& sink) {
         if (err == ERROR_ACCESS_DENIED && pass == 0) {
             // read-only destination blocks the replace; clear it once
             DWORD a = GetFileAttributesW(xd.c_str());
-            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY)) {
+            if (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_READONLY) &&
+                !(a & FILE_ATTRIBUTE_DIRECTORY)) {
                 SetFileAttributesW(xd.c_str(), a & ~FILE_ATTRIBUTE_READONLY);
                 continue;
             }
@@ -573,7 +648,7 @@ bool TryRenameTree(const RoboJob& job, const CopySink& sink) {
     struct Reporter {
         const CopySink& sink;
         void Walk(const std::wstring& dir, int depth = 0) {
-            if (depth >= kMaxWalkDepth) return; // totals only; safe to stop
+            if (depth >= kMaxTreeDepth) return; // totals only; safe to stop
             WIN32_FIND_DATAW fd;
             HANDLE h = FindFirstFileExW(ExtPath(dir + L"\\*").c_str(),
                                         FindExInfoBasic, &fd,
@@ -689,8 +764,22 @@ void ExecutePlan(const Plan& plan, Operation op, const CopySink& sink,
 } // namespace
 
 int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
-                  Conflict policy, const CopySink& sink) {
+                  Conflict policy, const CopySink& userSink) {
     std::atomic<bool> anyError{false}, anyCopied{false};
+    std::atomic<unsigned long long> notCopied{0}; // errors + skips
+
+    // Whatever gets reported as an error also makes the run a failure. Counting
+    // the two separately let a folder that could not be created end as success.
+    CopySink sink = userSink;
+    sink.onError = [&](const std::wstring& m) {
+        anyError = true;
+        ++notCopied;
+        if (userSink.onError) userSink.onError(m);
+    };
+    sink.onSkip = [&](const std::wstring& p, unsigned long long size) {
+        ++notCopied;
+        if (userSink.onSkip) userSink.onSkip(p, size);
+    };
 
     for (const RoboJob& job : jobs) {
         if (Cancelled(sink)) break;
@@ -707,6 +796,16 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
                 anyCopied = true;
                 continue;
             }
+
+            // Moving a selected junction to another drive (or into an existing
+            // folder): the files belong to the folder it points at. Copy them
+            // and remove the link itself afterwards, never the files.
+            const DWORD srcAttr = GetFileAttributesW(ExtPath(job.srcDir).c_str());
+            const bool movesLink = op == Operation::Move &&
+                                   srcAttr != INVALID_FILE_ATTRIBUTES &&
+                                   (srcAttr & FILE_ATTRIBUTE_REPARSE_POINT);
+            const Operation jobOp = movesLink ? Operation::Copy : op;
+            const unsigned long long notCopiedBefore = notCopied;
 
             // Streaming: the pool starts copying the first directory while
             // the walk is still classifying the rest of the tree. Big files
@@ -734,7 +833,7 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
                                     continue;
                                 }
                             }
-                            if (ProcessItem(it, op, sink)) anyCopied = true;
+                            if (ProcessItem(it, jobOp, sink)) anyCopied = true;
                             else if (!Cancelled(sink)) anyError = true;
                         }
                 });
@@ -745,35 +844,41 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
 
             for (const Item& it : bigs) {
                 if (Cancelled(sink)) break;
-                if (ProcessItem(it, op, sink)) anyCopied = true;
+                if (ProcessItem(it, jobOp, sink)) anyCopied = true;
                 else if (!Cancelled(sink)) anyError = true;
             }
 
             // Move cleanup: drop emptied source dirs, deepest first. Fails
             // harmlessly wherever skipped/failed files remain — robocopy
             // leaves those directories behind too.
-            if (op == Operation::Move && !Cancelled(sink))
-                for (const auto& d : dirsPost)
-                    RemoveDirectoryW(ExtPath(d).c_str());
+            if (movesLink) {
+                if (!Cancelled(sink) && notCopied == notCopiedBefore)
+                    RemoveSourceDir(job.srcDir);
+            } else if (op == Operation::Move && !Cancelled(sink)) {
+                for (const auto& d : dirsPost) RemoveSourceDir(d);
+            }
         } else {
             // Loose files into dstDir (which may not exist yet).
             CreateDirDeep(job.dstDir);
             Plan plan;
             for (size_t i = 0; i < job.files.size(); ++i) {
                 const std::wstring& f = job.files[i];
-                std::wstring src = job.srcDir + L"\\" + f;
+                std::wstring src = JoinPath(job.srcDir, f);
                 // dstNames[i] renames a same-folder copy ("x - Kopie"); absent
                 // => keep the source name.
-                std::wstring dst = job.dstDir + L"\\" +
-                    (i < job.dstNames.size() ? job.dstNames[i] : f);
+                std::wstring dst = JoinPath(
+                    job.dstDir, i < job.dstNames.size() ? job.dstNames[i] : f);
                 WIN32_FILE_ATTRIBUTE_DATA fa{};
                 // ExtPath is required here: ScanJobs stats the same file via
                 // Ext(), so a bare query would make the engine drop a
                 // >MAX_PATH loose file the scan already counted — a silent
                 // short copy reported as complete.
                 if (!GetFileAttributesExW(ExtPath(src).c_str(),
-                                          GetFileExInfoStandard, &fa))
-                    continue; // vanished since planning; scan skipped it too
+                                          GetFileExInfoStandard, &fa)) {
+                    // Selected, but gone or unreadable by now: say so.
+                    ReportError(sink, src, GetLastError());
+                    continue;
+                }
                 unsigned long long size =
                     ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
                 FileClass fc =
