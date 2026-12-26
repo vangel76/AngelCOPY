@@ -157,6 +157,33 @@ int wmain() {
         MoveFileW((root + L"\\unplugged").c_str(), (root + L"\\src").c_str());
     }
 
+    printf("Source names that look like the set-aside copy:\n");
+    for (int late = 0; late < 2; ++late) {
+        Reset(root);
+        Dirs({g_src + L"\\x"});
+        Write(g_dst + L"\\x", "old file");
+        Run r;
+        auto add = [] { Write(g_src + L"\\x.angelcopy-old-1", "incoming file"); };
+        if (late) r.beforeCopy = add; else add();
+        r.Go();
+        check(Read(g_dst + L"\\x.angelcopy-old-1") == "incoming file" &&
+                  Exists(g_dst + L"\\x\\."),
+              late ? "  also when it appears during the run" : "the new file stays");
+    }
+
+    printf("A file where the selected folder belongs:\n");
+    Reset(root);
+    Shell(L"rd /s /q \"" + g_dst + L"\"");
+    Write(g_dst, "in the way");
+    {
+        Run r; r.Go();
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW((g_dst + L".angelcopy-old*").c_str(), &fd);
+        check(r.rc == 1 && Read(g_dst + L"\\a.txt") == "a" && h == INVALID_HANDLE_VALUE,
+              "is replaced by the folder");
+        if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    }
+
     printf("File where a folder belongs, and the reverse:\n");
     auto clash = [&] {
         Reset(root);

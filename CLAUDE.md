@@ -296,8 +296,8 @@ build.bat                                             REM -> dist\*.dll, *.exe
   execute phase.
 - **The scan's verdicts are CARRIED to the engine** (`SetCarriedClasses` /
   `ClassifyOrCarried`, Sep 2026): GUI native runs collect per-file classes
-  during the scan (`SetCollectClasses`, `LowerCopy(dst)` → FileClass; by
-  DESTINATION, because one source can go to two places in one run; the same
+  during the scan (`SetCollectClasses`, exact destination path → FileClass;
+  by DESTINATION, because one source can go to two places in one run; the same
   goes for `FileDecision`s) and the
   copy pool looks them up instead of re-statting every destination — the
   second stat round WAS the copy phase on a skip-heavy mirror over a slow

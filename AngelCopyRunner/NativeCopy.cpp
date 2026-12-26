@@ -99,7 +99,7 @@ bool PolicySkips(Conflict policy, FileClass fc) {
 FileClass ClassifyOrCarried(const std::wstring& dst,
                             unsigned long long size, const FILETIME& mtime) {
     FileClass fc = FileClass::Lonely; // overwritten on a lookup hit (C4701)
-    if (AnyCarriedClasses() && LookupCarriedClass(acutil::LowerCopy(dst), fc))
+    if (AnyCarriedClasses() && LookupCarriedClass(dst, fc))
         return fc;
     unsigned long long dstSize = 0;
     return ClassifyFile(dst, size, mtime, dstSize);
@@ -125,7 +125,7 @@ bool DecideSkip(Item& it, FileClass fc, Conflict policy) {
     if (AnyFileDecisions() &&
         (fc == FileClass::DiffNewer || fc == FileClass::DiffOlder)) {
         FileDecision d;
-        if (LookupFileDecision(acutil::LowerCopy(it.dst), d)) {
+        if (LookupFileDecision(it.dst, d)) {
             switch (d.action) {
             case FileAction::Skip:      return true;
             case FileAction::Overwrite: return false;
@@ -571,15 +571,23 @@ bool IsRemotePath(const std::wstring& p) {
     return false;
 }
 
-// Anything beside the main data stream (a download's Zone.Identifier, macOS
-// metadata, tags)?
-bool HasNamedStreams(const std::wstring& path) {
+// True unless the file provably has nothing but its main stream. A lookup that
+// fails says nothing, and the ring would drop what it did not see.
+bool MayHaveNamedStreams(const std::wstring& path) {
     WIN32_FIND_STREAM_DATA sd;
     HANDLE h = FindFirstStreamW(ExtPath(path).c_str(), FindStreamInfoStandard, &sd, 0);
-    if (h == INVALID_HANDLE_VALUE) return false; // none, or no stream support
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD e = GetLastError(); // no streams, or a file system without
+        return e != ERROR_HANDLE_EOF && e != ERROR_INVALID_PARAMETER;
+    }
     bool named = false;
-    do named = wcscmp(sd.cStreamName, L"::$DATA") != 0;
-    while (!named && FindNextStreamW(h, &sd));
+    for (;;) {
+        if (wcscmp(sd.cStreamName, L"::$DATA") != 0) { named = true; break; }
+        if (!FindNextStreamW(h, &sd)) {
+            named = GetLastError() != ERROR_HANDLE_EOF;
+            break;
+        }
+    }
     FindClose(h);
     return named;
 }
@@ -591,7 +599,7 @@ bool CopyOneBig(const Item& it, const CopySink& sink) {
         return CopyOneFile(it, sink); // see IsRemotePath: measured, not a guess
     // The ring copies the main stream only; CopyFileEx carries them all, as it
     // does for every small file.
-    if (HasNamedStreams(it.src)) return CopyOneFile(it, sink);
+    if (MayHaveNamedStreams(it.src)) return CopyOneFile(it, sink);
     DWORD e = RingCopyFile(it, sink);
     if (e == 0) return true;
     if (e == ERROR_REQUEST_ABORTED) return false;
@@ -801,8 +809,13 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
             // folder): the files belong to the folder it points at. Copy them
             // and remove the link itself afterwards, never the files.
             const DWORD srcAttr = GetFileAttributesW(ExtPath(job.srcDir).c_str());
+            // Unknown is not "ordinary folder": moving the contents of what
+            // turns out to be a junction would empty the folder it points at.
+            if (op == Operation::Move && srcAttr == INVALID_FILE_ATTRIBUTES) {
+                ReportError(sink, job.srcDir, GetLastError());
+                continue;
+            }
             const bool movesLink = op == Operation::Move &&
-                                   srcAttr != INVALID_FILE_ATTRIBUTES &&
                                    (srcAttr & FILE_ATTRIBUTE_REPARSE_POINT);
             const Operation jobOp = movesLink ? Operation::Copy : op;
             const unsigned long long notCopiedBefore = notCopied;
@@ -894,13 +907,24 @@ int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
     return anyError ? 8 : (anyCopied ? 1 : 0);
 }
 
+// A junction or symlink: renaming it moves no content. (A cloud folder is a
+// reparse point, too, and does carry its content.)
+bool IsNameLink(const std::wstring& path) {
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(ExtPath(path).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) &&
+           IsReparseTagNameSurrogate(fd.dwReserved0);
+}
+
 bool TryQuickRenameMove(const RoboJob& job) {
     if (!job.files.empty()) return false; // whole-tree jobs only
     // Exclusions active (Unreal preset): a whole-tree rename would move the
     // excluded cache folders along — silently ignoring the choice the user
     // just made in the prompt. Fall through to the per-file path, which is
-    // the only way to honor them.
-    if (AnyExcludedDirs()) return false;
+    // the only way to honor them. A link is different: nothing moves along.
+    if (AnyExcludedDirs() && !IsNameLink(job.srcDir)) return false;
     if (GetFileAttributesW(ExtPath(job.dstDir).c_str()) != INVALID_FILE_ATTRIBUTES)
         return false; // destination exists: conflicts possible, scan first
     CreateDirDeep(ParentOf(job.dstDir));

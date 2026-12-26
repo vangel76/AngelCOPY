@@ -123,24 +123,53 @@ bool IsLink(const std::wstring& path) {
 
 // Search results can offer a folder together with something inside it. A move
 // takes the inner item along with its folder, so its own job would only find
-// its source gone.
+// its source gone. Unless a link lies between the two: the folder's move never
+// enters it, so that item keeps its job and goes first.
 void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
     std::unordered_set<std::wstring> moved;
     for (const RoboJob& j : jobs)
         if (j.files.empty() && !IsLink(j.srcDir)) moved.insert(j.srcDir);
-    auto inside = [&](std::wstring p) { // p itself or a folder above it
+    enum class Reach { Outside, ByWalk, ViaLink };
+    auto reach = [&](std::wstring p) { // does a moved folder's walk get into p?
+        std::vector<std::wstring> between;
         for (;;) {
-            if (moved.count(p)) return true;
+            if (moved.count(p)) {
+                for (const auto& d : between)
+                    if (IsLink(d)) return Reach::ViaLink;
+                return Reach::ByWalk;
+            }
+            between.push_back(p);
             const std::wstring up = ParentDir(p);
-            if (up.size() >= p.size()) return false;
+            if (up.size() >= p.size()) return Reach::Outside;
             p = up;
         }
     };
-    jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [&](const RoboJob& j) {
-                   if (!j.files.empty()) return inside(j.srcDir);
-                   const std::wstring up = ParentDir(j.srcDir);
-                   return up.size() < j.srcDir.size() && inside(up);
-               }), jobs.end());
+    std::vector<RoboJob> first, rest;
+    for (RoboJob& j : jobs) {
+        Reach r = Reach::Outside;
+        if (j.files.empty()) {
+            const std::wstring up = ParentDir(j.srcDir);
+            if (up.size() < j.srcDir.size()) r = reach(up);
+            if (r == Reach::ByWalk && IsLink(j.srcDir)) r = Reach::ViaLink;
+        } else {
+            r = reach(j.srcDir);
+            if (r == Reach::ByWalk) { // the walk skips linked files, too
+                std::vector<std::wstring> links;
+                for (const auto& f : j.files)
+                    if (IsLink(JoinPath(j.srcDir, f))) links.push_back(f);
+                if (!links.empty()) { j.files = std::move(links); r = Reach::ViaLink; }
+            }
+        }
+        if (r == Reach::ByWalk) continue;
+        j.viaLink = r == Reach::ViaLink;
+        (j.viaLink ? first : rest).push_back(std::move(j));
+    }
+    // Deeper paths first: a link behind a link goes before it.
+    std::stable_sort(first.begin(), first.end(), [](const RoboJob& a, const RoboJob& b) {
+        return a.srcDir.size() > b.srcDir.size();
+    });
+    for (RoboJob& j : rest) first.push_back(std::move(j));
+    jobs = std::move(first);
 }
 
 } // namespace
@@ -150,7 +179,8 @@ std::vector<RoboJob> PlanJobs(Operation op,
                               const std::vector<std::wstring>& sources,
                               const std::wstring& copyWord) {
     std::vector<RoboJob> jobs;
-    // parent-dir(lowercased) -> index into `jobs` for grouped loose files
+    // parent dir -> index into `jobs` for grouped loose files. Exact spelling:
+    // in a case-sensitive folder "A" and "a" are two parents.
     std::map<std::wstring, size_t> fileGroups;
     std::unordered_set<std::wstring> seen;
     const bool isCopy = (op == Operation::Copy);
@@ -197,14 +227,13 @@ std::vector<RoboJob> PlanJobs(Operation op,
 
             // Different folder: group by parent directory so files sharing a
             // folder become one job with multiple file filters.
-            std::wstring key = LowerCopy(parent);
-            auto it = fileGroups.find(key);
+            auto it = fileGroups.find(parent);
             if (it == fileGroups.end()) {
                 RoboJob job;
                 job.srcDir = parent;
                 job.dstDir = dstDir;
                 job.files.push_back(name);
-                fileGroups[key] = jobs.size();
+                fileGroups[parent] = jobs.size();
                 jobs.push_back(std::move(job));
             } else {
                 jobs[it->second].files.push_back(name);
@@ -353,19 +382,31 @@ PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror) {
     // A mirror deletes below every destination folder. No source may live
     // there, and no two sources may share one: each would purge the other's.
     std::unordered_set<std::wstring> targets, purged;
+    std::vector<std::pair<std::wstring, std::wstring>> written; // key, path
     for (size_t i = 0; i < jobs.size(); ++i) {
         const RoboJob& j = jobs[i];
         if (j.files.empty()) {
             purged.insert(dstKeys[i]);
+            written.emplace_back(dstKeys[i], j.dstDir);
             if (!targets.insert(dstKeys[i]).second)
                 return {PlanProblem::SameTarget, j.dstDir};
         }
         for (size_t k = 0; k < j.files.size(); ++k) {
             const std::wstring t = JoinPath(dstKeys[i], TargetName(j, k));
+            written.emplace_back(LowerCopy(t), JoinPath(j.dstDir, TargetName(j, k)));
             if (!targets.insert(LowerCopy(t)).second)
                 return {PlanProblem::SameTarget, JoinPath(j.dstDir, TargetName(j, k))};
         }
     }
+    // The names may not nest and the places still do (a destination that is a
+    // link into another one): the outer purge would take the inner files.
+    for (const auto& w : written)
+        for (std::wstring k = w.first;;) {
+            const size_t cut = k.find_last_of(L'\\');
+            if (cut == std::wstring::npos) break;
+            k.resize(cut);
+            if (purged.count(k)) return {PlanProblem::SameTarget, w.second};
+        }
     for (size_t i = 0; i < jobs.size(); ++i)
         for (std::wstring k = srcKeys[i];;) { // the source and everything above it
             if (purged.count(k))
@@ -426,7 +467,7 @@ void CollectClass(ScanResult& acc, FileClass fc, const std::wstring& dst) {
     // Fast-path Lonely entries arrive with an empty dst (no strings built);
     // the engine's dstFresh shortcut covers those statlessly anyway.
     if (g_collectClasses && !dst.empty())
-        acc.classes.emplace(LowerCopy(dst), fc);
+        acc.classes.emplace(dst, fc);
 }
 
 void Account(ScanResult& acc, FileClass fc, unsigned long long size,
@@ -743,7 +784,12 @@ std::vector<std::wstring> ScanExtras(const std::vector<RoboJob>& jobs,
     for (const RoboJob& job : jobs) {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (!job.files.empty()) continue; // loose files: plain copy, no purge
-        if (!IsDirectory(job.dstDir)) continue; // nothing there yet
+        if (!IsDirectory(job.dstDir)) {
+            // A file where the selected folder belongs: the mirror replaces it.
+            if (Exists(job.dstDir) && IsDirectory(job.srcDir))
+                extras.push_back(job.dstDir);
+            continue;
+        }
         FindExtras(job.srcDir, job.dstDir, extras, prog);
     }
     return extras;
@@ -784,8 +830,8 @@ void SetCarriedClasses(std::unordered_map<std::wstring, FileClass>&& m) {
 
 bool AnyCarriedClasses() { return !g_carriedClasses.empty(); }
 
-bool LookupCarriedClass(const std::wstring& dstLower, FileClass& fc) {
-    auto it = g_carriedClasses.find(dstLower);
+bool LookupCarriedClass(const std::wstring& dst, FileClass& fc) {
+    auto it = g_carriedClasses.find(dst);
     if (it == g_carriedClasses.end()) return false;
     fc = it->second;
     return true;
@@ -801,8 +847,8 @@ void SetFileDecisions(std::unordered_map<std::wstring, FileDecision>&& m) {
 
 bool AnyFileDecisions() { return !g_fileDecisions.empty(); }
 
-bool LookupFileDecision(const std::wstring& dstLower, FileDecision& d) {
-    auto it = g_fileDecisions.find(dstLower);
+bool LookupFileDecision(const std::wstring& dst, FileDecision& d) {
+    auto it = g_fileDecisions.find(dst);
     if (it == g_fileDecisions.end()) return false;
     d = it->second;
     return true;
@@ -815,7 +861,7 @@ void AdjustForDecisions(const std::vector<ConflictItem>& items, Conflict policy,
     skipped.byChoice = true;
     for (const ConflictItem& it : items) {
         FileDecision d;
-        if (!LookupFileDecision(LowerCopy(it.dst), d)) continue;
+        if (!LookupFileDecision(it.dst, d)) continue;
         const unsigned long long grow =
             (it.size > it.dstSize) ? it.size - it.dstSize : 0;
         const bool policyCopies = PolicyCopies(policy, it.fc);

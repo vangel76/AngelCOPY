@@ -131,7 +131,7 @@ bool DecideEachImage(Operation op, const std::vector<RoboJob>& jobs,
         unsigned long long restCount = 0;
         std::vector<std::wstring> rest;
         for (const ConflictItem& c : scan.conflictItems) {
-            if (decisions.count(acutil::LowerCopy(c.dst))) continue;
+            if (decisions.count(c.dst)) continue;
             ++restCount;
             if (rest.size() < 500) rest.push_back(c.dst);
         }
@@ -285,29 +285,23 @@ int wmain(int argc, wchar_t** argv) {
         PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
     // A mirror keeps the source's names, so it refuses equal ones instead.
     if (!sync) KeepSameNamesApart(jobs);
-    // Renaming a selected link is safe wherever it goes, even into the folder it
-    // points at, which PlanOk would refuse for copying its contents. Everything
-    // else is checked first: a refusal must leave the whole selection alone.
-    if (op == Operation::Move) {
-        auto isLink = [](const RoboJob& j) {
-            const DWORD a = GetFileAttributesW(acutil::ExtLongPath(j.srcDir).c_str());
-            return j.files.empty() && a != INVALID_FILE_ATTRIBUTES &&
-                   (a & FILE_ATTRIBUTE_REPARSE_POINT);
-        };
-        std::vector<RoboJob> rest, renamed;
+    // Nothing moves before the plan is accepted. Selected links are judged
+    // later: renaming one is safe wherever it goes, even into the folder it
+    // points at, which PlanOk would refuse for copying its contents.
+    auto isLink = [op](const RoboJob& j) {
+        if (op != Operation::Move || !j.files.empty()) return false;
+        const DWORD a = GetFileAttributesW(acutil::ExtLongPath(j.srcDir).c_str());
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+    {
+        std::vector<RoboJob> others;
         for (const RoboJob& j : jobs)
-            if (!isLink(j)) rest.push_back(j);
-        if (!PlanOk(rest, sync, consoleMode)) return 3; // nothing touched
-        rest.clear();
-        for (const RoboJob& j : jobs)
-            (isLink(j) && TryQuickRenameMove(j) ? renamed : rest).push_back(j);
-        jobs = std::move(rest);
-        if (CheckJobs(jobs, sync).problem != PlanProblem::None)
-            for (const RoboJob& j : renamed)
-                MoveFileExW(acutil::ExtLongPath(j.dstDir).c_str(),
-                            acutil::ExtLongPath(j.srcDir).c_str(), 0);
+            if (!isLink(j)) others.push_back(j);
+        if (!PlanOk(others, sync, consoleMode)) return 3; // nothing touched
     }
-    if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
+    // Items behind a link have to run first, so nothing may be renamed ahead.
+    const bool ordered = std::any_of(jobs.begin(), jobs.end(),
+                                     [](const RoboJob& j) { return j.viaLink; });
 
     // GUI runs collect the scan's per-file verdicts, so the copy phase
     // consumes them (SetCarriedClasses below) rather than paying a SECOND
@@ -332,6 +326,19 @@ int wmain(int argc, wchar_t** argv) {
             if (uc.skipCaches) SetExcludedDirs(UnrealExcludeNames());
         }
     }
+
+    // Past the last question that calls the whole move off: rename the links.
+    if (op == Operation::Move && !ordered) {
+        std::vector<RoboJob> rest, renamed;
+        for (const RoboJob& j : jobs)
+            (isLink(j) && TryQuickRenameMove(j) ? renamed : rest).push_back(j);
+        jobs = std::move(rest);
+        if (CheckJobs(jobs, sync).problem != PlanProblem::None)
+            for (const RoboJob& j : renamed)
+                MoveFileExW(acutil::ExtLongPath(j.dstDir).c_str(),
+                            acutil::ExtLongPath(j.srcDir).c_str(), 0);
+    }
+    if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
 
     // ---- sync (mirror): confirmed copy + purge ----
     if (sync) {
@@ -412,7 +419,7 @@ int wmain(int argc, wchar_t** argv) {
     // single rename BEFORE any scan or window: no conflict is possible there,
     // and walking 500k files first would be pure ceremony. Cross-volume or
     // existing destinations fall through to the normal flow.
-    if (op == Operation::Move) {
+    if (op == Operation::Move && !ordered) {
         jobs.erase(std::remove_if(jobs.begin(), jobs.end(), TryQuickRenameMove),
                    jobs.end());
         if (jobs.empty()) return 0; // everything moved by rename — done

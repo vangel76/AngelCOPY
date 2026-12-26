@@ -305,7 +305,7 @@ void Record(DlgState* st, const ConflictItem& it, FileAction a) {
     FileDecision d;
     d.action = a;
     if (a == FileAction::Rename) d.newName = st->renamer->Reserve(it);
-    (*st->decisions)[acutil::LowerCopy(it.dst)] = std::move(d);
+    (*st->decisions)[it.dst] = std::move(d);
 }
 
 void Pick(HWND hwnd, DlgState* st, FileAction a) {
@@ -317,7 +317,7 @@ void Pick(HWND hwnd, DlgState* st, FileAction a) {
         if (a == FileAction::Rename) {
             // Keep both needs a name per file — no policy expresses it.
             for (const ConflictItem& it : *st->items)
-                if (!st->decisions->count(acutil::LowerCopy(it.dst)))
+                if (!st->decisions->count(it.dst))
                     Record(st, it, FileAction::Rename);
         } else {
             st->out.restPolicy =
