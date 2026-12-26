@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
+#include <deque>
+#include <memory>
 #include <thread>
 
 namespace angelcopy {
@@ -97,13 +99,30 @@ bool PolicySkips(Conflict policy, FileClass fc) {
 // discarded over the memory cap) stats for real, so carried verdicts are
 // an optimization, never the only truth.
 FileClass ClassifyOrCarried(const std::wstring& dst,
-                            unsigned long long size, const FILETIME& mtime) {
+                            unsigned long long size, const FILETIME& mtime,
+                            DirListing* listing = nullptr) {
     FileClass fc = FileClass::Lonely; // overwritten on a lookup hit (C4701)
     if (AnyCarriedClasses() && LookupCarriedClass(dst, fc))
         return fc;
     unsigned long long dstSize = 0;
-    return ClassifyFile(dst, size, mtime, dstSize);
+    // Carried verdicts present: misses are rare, a listing would not pay.
+    return ClassifyFile(AnyCarriedClasses() ? nullptr : listing, dst, size, mtime,
+                        dstSize);
 }
+
+// One job's part in the shared pool. Jobs run side by side; what must not mix
+// is what belongs to each of them: its error and skip count, and the cleanup of
+// its source folders after a move.
+struct JobRun {
+    Operation op = Operation::Copy;
+    CopySink sink; // the caller's, plus this job's counting
+    std::vector<std::wstring> dirsPost; // source folders, deepest first
+    std::wstring link; // a moved junction: only this is removed, if all was copied
+    std::atomic<unsigned long long> notCopied{0}; // errors + skips
+    // Open batches and big files, plus the producer. Whoever brings it to zero
+    // cleans up, so a finished folder is gone while others are still moving.
+    std::atomic<int> pending{1};
+};
 
 struct Item {
     std::wstring src, dst;
@@ -116,6 +135,10 @@ struct Item {
     // "Keep both" target (compare dialog): the name was free when the user
     // picked it — never overwrite whatever may have appeared there since.
     bool noReplace = false;
+    // Picked one by one (not found by a walk): size and date still to be read.
+    bool selected = false;
+    std::shared_ptr<DirListing> listing; // of the destination folder
+    JobRun* job = nullptr;
 };
 
 // The per-file skip decision. A conflict the user decided in the compare
@@ -139,18 +162,20 @@ bool DecideSkip(Item& it, FileClass fc, Conflict policy) {
     return PolicySkips(policy, fc);
 }
 
-struct Plan {
-    std::vector<Item> smallItems;   // < kBigFileBytes, in directory walk order
-    std::vector<Item> big;     // copied one at a time via the overlapped ring
-    std::vector<Item> skips;   // listed but not copied (green bar)
-    // Source dirs post-order (deepest first), for move cleanup: after a move,
-    // emptied source directories are removed bottom-up; RemoveDirectory fails
-    // harmlessly on dirs still holding policy-skipped files.
-    std::vector<std::wstring> srcDirsPostOrder;
-};
-
 // Streaming walker->pool queue; see BatchQueue.h for why it streams.
 using ChunkQueue = BatchQueue<Item>;
+
+// Big files wait here until the pool is done (the ring wants the bandwidth to
+// itself). Filled by the walk and by workers that find a selected file is big.
+struct BigFiles {
+    std::mutex m;
+    std::vector<Item> items;
+    void Add(Item&& it) {
+        it.job->pending.fetch_add(1);
+        std::lock_guard<std::mutex> l(m);
+        items.push_back(std::move(it));
+    }
+};
 
 // False for a link (junction, symlink) and for the root of a drive or share.
 bool HasOrdinaryDirAttributes(const std::wstring& dir) {
@@ -167,9 +192,9 @@ bool HasOrdinaryDirAttributes(const std::wstring& dir) {
 // chunk is flushed before recursing into a subdirectory and at 256 files, so
 // copying starts as soon as the first directory is read.
 void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
-                Conflict policy, const CopySink& sink, ChunkQueue& queue,
-                std::vector<Item>& bigs, std::vector<std::wstring>& dirsPost,
+                Conflict policy, JobRun& job, ChunkQueue& queue, BigFiles& bigs,
                 int depth = 0) {
+    const CopySink& sink = job.sink;
     if (Cancelled(sink)) return;
     if (depth >= kMaxTreeDepth) {
         ReportError(sink, srcDir, ERROR_STACK_OVERFLOW);
@@ -215,9 +240,22 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
         Sleep(kRetryWaitMs);
     }
 
+    std::shared_ptr<DirListing> listing;
     std::vector<Item> run;
     auto flush = [&] {
-        if (!run.empty()) queue.Push(std::move(run));
+        if (!run.empty()) {
+            // Batches leave before the folder is read to its end, so the
+            // listing is told a full batch at least; a much larger destination
+            // folder falls back to single queries.
+            if (!dstFresh) {
+                if (!listing)
+                    listing = std::make_shared<DirListing>(
+                        dstDir, run.size(), [&sink] { return Cancelled(sink); });
+                for (Item& it : run) it.listing = listing;
+            }
+            job.pending.fetch_add(1);
+            queue.Push(std::move(run));
+        }
         run = std::vector<Item>();
     };
 
@@ -261,12 +299,12 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
 
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 flush(); // keep chunks single-directory
-                WalkStream(src, dst, policy, sink, queue, bigs, dirsPost,
-                           depth + 1);
+                WalkStream(src, dst, policy, job, queue, bigs, depth + 1);
             } else {
                 unsigned long long size =
                     ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
                 Item it{std::move(src), std::move(dst), size};
+                it.job = &job;
                 if (size >= kBigFileBytes) {
                     // Big files are rare: classify inline (they must be routed
                     // to the ring here, a worker can't do that).
@@ -277,7 +315,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
                     if (DecideSkip(it, fc, policy)) {
                         if (sink.onSkip) sink.onSkip(it.src, it.size);
                     } else {
-                        bigs.push_back(std::move(it));
+                        bigs.Add(std::move(it));
                     }
                 } else {
                     // Freshly created dir -> Lonely by construction, no dest
@@ -300,7 +338,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
         if (listErr != ERROR_NO_MORE_FILES) ReportError(sink, srcDir, listErr);
     }
     flush();
-    dirsPost.push_back(srcDir);
+    job.dirsPost.push_back(srcDir);
 }
 
 // ---- per-file copy (CopyFileEx) -------------------------------------------
@@ -440,7 +478,7 @@ DWORD RingCopyFile(const Item& it, const CopySink& sink) {
         DWORD len;
     };
     // Ring buffers are reused across files: big files run strictly serially
-    // (ExecutePlan / the bigs loop), and a batch of just-over-32-MiB files
+    // (the bigs loop), and a batch of just-over-32-MiB files
     // paid an 8 x 8 MiB VirtualAlloc + zeroing per file for nothing. The
     // buffers live until process exit (the runner is short-lived). Geometry
     // (QD8 x 8 MiB) unchanged — this is allocation strategy, not tuning.
@@ -715,208 +753,199 @@ bool ProcessItem(const Item& it, Operation op, const CopySink& sink) {
     return ok;
 }
 
-// Small files: thread pool over directory-sharded chunks. One thread works one
-// directory's chunk at a time (NTFS serializes creates per directory), split
-// at kChunkFiles so a single flat directory still occupies every thread.
-void RunSmallPool(const std::vector<Item>& items, Operation op,
-                  const CopySink& sink, std::atomic<bool>& anyError,
-                  std::atomic<bool>& anyCopied) {
-    if (items.empty()) return;
-
-    std::vector<std::pair<size_t, size_t>> chunks; // [begin, end)
-    {
-        auto dirOf = [](const std::wstring& p) {
-            size_t cut = p.find_last_of(L'\\');
-            return cut == std::wstring::npos ? std::wstring() : p.substr(0, cut);
-        };
-        size_t start = 0;
-        std::wstring cur = dirOf(items[0].src);
-        for (size_t i = 1; i <= items.size(); ++i) {
-            bool boundary = (i == items.size()) || (i - start >= kChunkFiles);
-            if (!boundary) {
-                std::wstring d = dirOf(items[i].src);
-                boundary = (d != cur);
-                if (boundary) cur = std::move(d);
-            }
-            if (boundary) {
-                chunks.emplace_back(start, i);
-                start = i;
-            }
-        }
+// One batch, one big file or the producer is through with this job.
+void FinishPart(JobRun& job) {
+    if (job.pending.fetch_sub(1) != 1 || Cancelled(job.sink)) return;
+    if (!job.link.empty()) {
+        if (job.notCopied == 0) RemoveSourceDir(job.link);
+    } else if (job.op == Operation::Move) {
+        // Fails harmlessly wherever skipped/failed files remain — robocopy
+        // leaves those directories behind too.
+        for (const auto& d : job.dirsPost) RemoveSourceDir(d);
     }
-
-    const int threads =
-        (int)std::min<size_t>((size_t)PoolThreads(), chunks.size());
-    std::atomic<size_t> next{0};
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t)
-        pool.emplace_back([&] {
-            for (;;) {
-                size_t c = next.fetch_add(1);
-                if (c >= chunks.size()) return;
-                for (size_t i = chunks[c].first; i < chunks[c].second; ++i) {
-                    if (Cancelled(sink)) return;
-                    if (ProcessItem(items[i], op, sink)) anyCopied = true;
-                    else if (!Cancelled(sink)) anyError = true;
-                }
-            }
-        });
-    for (auto& t : pool) t.join();
 }
 
-void ExecutePlan(const Plan& plan, Operation op, const CopySink& sink,
-                 std::atomic<bool>& anyError, std::atomic<bool>& anyCopied) {
-    // Skips first: they advance the green bar instantly — the scan already
-    // proved nothing needs doing for them. (Robocopy interleaved them; the
-    // order carries no information, /MT never had one.)
-    for (const Item& it : plan.skips) {
-        if (Cancelled(sink)) return;
-        if (sink.onSkip) sink.onSkip(it.src, it.size);
+// Decide on one small or selected item and copy or move it.
+void RunItem(Item& it, Conflict policy, BigFiles& bigs, std::atomic<bool>& anyError,
+             std::atomic<bool>& anyCopied) {
+    const CopySink& sink = it.job->sink;
+    if (it.selected) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        // ExtPath is required here: ScanJobs stats the same file via Ext(), so
+        // a bare query would drop a >MAX_PATH file the scan already counted.
+        if (!GetFileAttributesExW(ExtPath(it.src).c_str(), GetFileExInfoStandard, &fa)) {
+            // Selected, but gone or unreadable by now: say so.
+            ReportError(sink, it.src, GetLastError());
+            return;
+        }
+        it.size = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        it.mtime = fa.ftLastWriteTime;
     }
+    if (it.classify) {
+        // Deferred dest stat (see WalkStream): decide skip-vs-copy here so 16
+        // workers share the stat cost instead of the walk thread alone.
+        // Carried scan verdicts skip the stat entirely.
+        FileClass fc = ClassifyOrCarried(it.dst, it.size, it.mtime,
+                                         it.listing.get());
+        if (DecideSkip(it, fc, policy)) {
+            if (sink.onSkip) sink.onSkip(it.src, it.size);
+            return;
+        }
+    }
+    it.listing.reset(); // a big file waits long; it needs no listing any more
+    if (Cancelled(sink)) return;
+    if (it.selected && it.size >= kBigFileBytes) {
+        bigs.Add(std::move(it));
+        return;
+    }
+    if (ProcessItem(it, it.job->op, sink)) anyCopied = true;
+    else if (!Cancelled(sink)) anyError = true;
+}
 
-    RunSmallPool(plan.smallItems, op, sink, anyError, anyCopied);
+// Run `count` jobs side by side: one producer (this thread), one pool.
+//
+// A pool per job made 300 selected folders 3.4 times as slow as one folder
+// holding them: 300 times starting and joining 16 threads, and the last file of
+// each folder held up the next one.
+void RunTogether(Operation op, const RoboJob* jobs, size_t count, Conflict policy,
+                 const CopySink& userSink, std::atomic<bool>& anyError,
+                 std::atomic<bool>& anyCopied) {
+    // Files only: no more threads than batches. A folder's size is unknown.
+    size_t batches = 0;
+    for (size_t i = 0; i < count; ++i)
+        batches += jobs[i].files.empty() ? 64
+                                         : (jobs[i].files.size() - 1) / kChunkFiles + 1;
+    const size_t threads = std::min<size_t>((size_t)PoolThreads(), batches);
 
-    for (const Item& it : plan.big) {
-        if (Cancelled(sink)) return;
-        if (ProcessItem(it, op, sink)) anyCopied = true;
-        else if (!Cancelled(sink)) anyError = true;
+    std::deque<JobRun> runs; // stable addresses: the queued items point into it
+    BigFiles bigs;
+    ChunkQueue queue;
+    std::vector<std::thread> pool;
+    for (size_t t = 0; t < threads; ++t)
+        pool.emplace_back([&] {
+            std::vector<Item> chunk;
+            while (queue.Pop(chunk)) {
+                JobRun& job = *chunk.front().job; // batches are never mixed
+                for (Item& it : chunk) {
+                    if (Cancelled(userSink)) return;
+                    RunItem(it, policy, bigs, anyError, anyCopied);
+                }
+                FinishPart(job);
+            }
+        });
+
+    // Jobs that put selected files into the same folder share its listing.
+    std::unordered_map<std::wstring, size_t> wanted;
+    for (size_t i = 0; i < count; ++i)
+        if (!jobs[i].files.empty()) wanted[jobs[i].dstDir] += jobs[i].files.size();
+    std::unordered_map<std::wstring, std::shared_ptr<DirListing>> listings;
+    std::wstring parentMade;
+    for (size_t i = 0; i < count && !Cancelled(userSink); ++i) {
+        const RoboJob& job = jobs[i];
+        JobRun& run = runs.emplace_back();
+        run.op = op;
+        run.sink = userSink;
+        // Whatever gets reported as an error also makes the run a failure.
+        // Counting the two separately let a folder that could not be created
+        // end as success.
+        run.sink.onError = [&run, &userSink, &anyError](const std::wstring& m) {
+            anyError = true;
+            ++run.notCopied;
+            if (userSink.onError) userSink.onError(m);
+        };
+        run.sink.onSkip = [&run, &userSink](const std::wstring& p,
+                                            unsigned long long size) {
+            ++run.notCopied;
+            if (userSink.onSkip) userSink.onSkip(p, size);
+        };
+
+        if (job.files.empty()) {
+            // The destination's parents may not exist yet (robocopy created
+            // the full path; so must we). Only the parents — TryRenameTree
+            // needs dstDir itself absent for the rename fast path.
+            std::wstring parent = ParentOf(job.dstDir);
+            if (parent != parentMade) {
+                CreateDirDeep(parent);
+                parentMade = std::move(parent);
+            }
+            // Whole-tree job. A move whose destination doesn't exist yet may
+            // collapse into a single rename (same volume only — the
+            // filesystem decides).
+            if (op == Operation::Move && TryRenameTree(job, run.sink)) {
+                anyCopied = true;
+                continue;
+            }
+            // Moving a selected junction to another drive (or into an existing
+            // folder): the files belong to the folder it points at. Copy them
+            // and remove the link itself afterwards, never the files.
+            if (op == Operation::Move) {
+                const DWORD a = GetFileAttributesW(ExtPath(job.srcDir).c_str());
+                // Unknown is not "ordinary folder": moving the contents of what
+                // turns out to be a junction would empty the folder it points at.
+                if (a == INVALID_FILE_ATTRIBUTES) {
+                    ReportError(run.sink, job.srcDir, GetLastError());
+                    FinishPart(run);
+                    continue;
+                }
+                if (a & FILE_ATTRIBUTE_REPARSE_POINT) {
+                    run.op = Operation::Copy;
+                    run.link = job.srcDir;
+                }
+            }
+            // Streaming: the pool copies the first directory while the walk is
+            // still reading the rest of the tree.
+            WalkStream(job.srcDir, job.dstDir, policy, run, queue, bigs);
+        } else {
+            // Loose files into dstDir (which may not exist yet).
+            CreateDirDeep(job.dstDir);
+            auto& listing = listings[job.dstDir];
+            if (!listing)
+                listing = std::make_shared<DirListing>(
+                    job.dstDir, wanted[job.dstDir],
+                    [&userSink] { return Cancelled(userSink); });
+            std::vector<Item> chunk;
+            for (size_t f = 0; f < job.files.size(); ++f) {
+                Item it{JoinPath(job.srcDir, job.files[f]),
+                        // dstNames[f] renames a same-folder copy ("x - Kopie");
+                        // absent => keep the source name.
+                        JoinPath(job.dstDir, f < job.dstNames.size() ? job.dstNames[f]
+                                                                     : job.files[f])};
+                it.selected = it.classify = true;
+                it.listing = listing;
+                it.job = &run;
+                chunk.push_back(std::move(it));
+                if (chunk.size() >= kChunkFiles || f + 1 == job.files.size()) {
+                    run.pending.fetch_add(1);
+                    queue.Push(std::move(chunk));
+                    chunk = std::vector<Item>();
+                }
+            }
+        }
+        FinishPart(run);
+    }
+    listings.clear(); // the queued items hold what they still need
+    queue.Close();
+    for (auto& t : pool) t.join();
+
+    for (const Item& it : bigs.items) {
+        if (Cancelled(userSink)) break;
+        if (ProcessItem(it, it.job->op, it.job->sink)) anyCopied = true;
+        else if (!Cancelled(userSink)) anyError = true;
+        FinishPart(*it.job);
     }
 }
 
 } // namespace
 
 int RunNativeJobs(Operation op, const std::vector<RoboJob>& jobs,
-                  Conflict policy, const CopySink& userSink) {
+                  Conflict policy, const CopySink& sink) {
     std::atomic<bool> anyError{false}, anyCopied{false};
-    std::atomic<unsigned long long> notCopied{0}; // errors + skips
-
-    // Whatever gets reported as an error also makes the run a failure. Counting
-    // the two separately let a folder that could not be created end as success.
-    CopySink sink = userSink;
-    sink.onError = [&](const std::wstring& m) {
-        anyError = true;
-        ++notCopied;
-        if (userSink.onError) userSink.onError(m);
-    };
-    sink.onSkip = [&](const std::wstring& p, unsigned long long size) {
-        ++notCopied;
-        if (userSink.onSkip) userSink.onSkip(p, size);
-    };
-
-    for (const RoboJob& job : jobs) {
-        if (Cancelled(sink)) break;
-
-        if (job.files.empty()) {
-            // The destination's parents may not exist yet (robocopy created
-            // the full path; so must we). Only the parents — TryRenameTree
-            // needs dstDir itself absent for the rename fast path.
-            CreateDirDeep(ParentOf(job.dstDir));
-            // Whole-tree job. A move whose destination doesn't exist yet may
-            // collapse into a single rename (same volume only — the
-            // filesystem decides).
-            if (op == Operation::Move && TryRenameTree(job, sink)) {
-                anyCopied = true;
-                continue;
-            }
-
-            // Moving a selected junction to another drive (or into an existing
-            // folder): the files belong to the folder it points at. Copy them
-            // and remove the link itself afterwards, never the files.
-            const DWORD srcAttr = GetFileAttributesW(ExtPath(job.srcDir).c_str());
-            // Unknown is not "ordinary folder": moving the contents of what
-            // turns out to be a junction would empty the folder it points at.
-            if (op == Operation::Move && srcAttr == INVALID_FILE_ATTRIBUTES) {
-                ReportError(sink, job.srcDir, GetLastError());
-                continue;
-            }
-            const bool movesLink = op == Operation::Move &&
-                                   (srcAttr & FILE_ATTRIBUTE_REPARSE_POINT);
-            const Operation jobOp = movesLink ? Operation::Copy : op;
-            const unsigned long long notCopiedBefore = notCopied;
-
-            // Streaming: the pool starts copying the first directory while
-            // the walk is still classifying the rest of the tree. Big files
-            // run after the pool (the ring wants the bandwidth to itself).
-            ChunkQueue queue;
-            std::vector<Item> bigs;
-            std::vector<std::wstring> dirsPost;
-            std::vector<std::thread> pool;
-            const int threads = PoolThreads();
-            for (int t = 0; t < threads; ++t)
-                pool.emplace_back([&] {
-                    std::vector<Item> chunk;
-                    while (queue.Pop(chunk))
-                        for (Item& it : chunk) {
-                            if (Cancelled(sink)) return;
-                            if (it.classify) {
-                                // Deferred dest stat (see WalkStream): decide
-                                // skip-vs-copy here so 16 workers share the
-                                // stat cost instead of the walk thread alone.
-                                // Carried scan verdicts skip the stat entirely.
-                                FileClass fc = ClassifyOrCarried(
-                                    it.dst, it.size, it.mtime);
-                                if (DecideSkip(it, fc, policy)) {
-                                    if (sink.onSkip) sink.onSkip(it.src, it.size);
-                                    continue;
-                                }
-                            }
-                            if (ProcessItem(it, jobOp, sink)) anyCopied = true;
-                            else if (!Cancelled(sink)) anyError = true;
-                        }
-                });
-            WalkStream(job.srcDir, job.dstDir, policy, sink, queue, bigs,
-                       dirsPost);
-            queue.Close();
-            for (auto& t : pool) t.join();
-
-            for (const Item& it : bigs) {
-                if (Cancelled(sink)) break;
-                if (ProcessItem(it, jobOp, sink)) anyCopied = true;
-                else if (!Cancelled(sink)) anyError = true;
-            }
-
-            // Move cleanup: drop emptied source dirs, deepest first. Fails
-            // harmlessly wherever skipped/failed files remain — robocopy
-            // leaves those directories behind too.
-            if (movesLink) {
-                if (!Cancelled(sink) && notCopied == notCopiedBefore)
-                    RemoveSourceDir(job.srcDir);
-            } else if (op == Operation::Move && !Cancelled(sink)) {
-                for (const auto& d : dirsPost) RemoveSourceDir(d);
-            }
-        } else {
-            // Loose files into dstDir (which may not exist yet).
-            CreateDirDeep(job.dstDir);
-            Plan plan;
-            for (size_t i = 0; i < job.files.size(); ++i) {
-                const std::wstring& f = job.files[i];
-                std::wstring src = JoinPath(job.srcDir, f);
-                // dstNames[i] renames a same-folder copy ("x - Kopie"); absent
-                // => keep the source name.
-                std::wstring dst = JoinPath(
-                    job.dstDir, i < job.dstNames.size() ? job.dstNames[i] : f);
-                WIN32_FILE_ATTRIBUTE_DATA fa{};
-                // ExtPath is required here: ScanJobs stats the same file via
-                // Ext(), so a bare query would make the engine drop a
-                // >MAX_PATH loose file the scan already counted — a silent
-                // short copy reported as complete.
-                if (!GetFileAttributesExW(ExtPath(src).c_str(),
-                                          GetFileExInfoStandard, &fa)) {
-                    // Selected, but gone or unreadable by now: say so.
-                    ReportError(sink, src, GetLastError());
-                    continue;
-                }
-                unsigned long long size =
-                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-                FileClass fc =
-                    ClassifyOrCarried(dst, size, fa.ftLastWriteTime);
-                Item it{std::move(src), std::move(dst), size};
-                if (DecideSkip(it, fc, policy)) plan.skips.push_back(std::move(it));
-                else if (size >= kBigFileBytes) plan.big.push_back(std::move(it));
-                else                            plan.smallItems.push_back(std::move(it));
-            }
-            ExecutePlan(plan, op, sink, anyError, anyCopied);
-        }
+    if (JobsInteract(op, jobs)) {
+        for (const RoboJob& j : jobs)
+            if (!Cancelled(sink))
+                RunTogether(op, &j, 1, policy, sink, anyError, anyCopied);
+    } else {
+        RunTogether(op, jobs.data(), jobs.size(), policy, sink, anyError, anyCopied);
     }
     return anyError ? 8 : (anyCopied ? 1 : 0);
 }

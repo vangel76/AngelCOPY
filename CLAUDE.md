@@ -272,6 +272,27 @@ build.bat                                             REM -> dist\*.dll, *.exe
   a dest dir it just CREATED (`dstFresh`, from CreateDirectoryEx not returning
   ALREADY_EXISTS) classifies everything as Lonely without stats. Keep scan and
   engine decisions identical or totals drift (existing gotcha below).
+- **Existing destination folders are LISTED, not asked file by file**
+  (`DirListing`, Robocopy.h). Measured, 10000 files that are all there: scan
+  91 -> 12 ms locally, 484 -> 49 ms on a loopback share; the mirror's extras walk
+  lists the source folder the same way (191 -> 12 / 270 -> 76 ms). Rules:
+  - A listing only answers for entries it contains. **Every miss is asked for by
+    name**: short names, another spelling (a case-sensitive folder can hold
+    both), a folder that could not be read, a file created since.
+    A wrong "not there" overwrites silently, or deletes in a mirror.
+  - It gives up on a folder with far more entries than files to look up, and is
+    not tried for fewer than four files.
+  - The scan holds back one folder's batches until its file count is known and
+    reads subfolders afterwards. The engine must stream, so its listing only
+    knows the first batch; flat folders beyond that fall back to single queries.
+  - Not used by the engine while carried verdicts are present (misses are rare).
+- **All jobs of a run share ONE pool** (`RunTogether`). A pool per job made 300
+  selected folders 3.4 times as slow (1526 -> 448 ms). Per-job state (error
+  count, source cleanup after a move) lives in `JobRun`; big files of all jobs
+  run last. `JobsInteract` (Robocopy.cpp) falls back to one job after the other
+  when one reads what another writes or moves away, compared by where the
+  folders really are, or when an item is reached through a link; the order of
+  the plan matters then. Jobs filling one folder share its `DirListing`.
 - **Engine-side classification is DEFERRED into the copy pool** (`Item::classify`
   + mtime): under `!dstFresh` the walk enqueues small files unclassified and the
   pool worker does the `ClassifyFile` dest stat and the skip-vs-copy decision.

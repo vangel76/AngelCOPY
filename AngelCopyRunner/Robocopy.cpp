@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <map>
+#include <memory>
 #include <thread>
 
 #pragma comment(lib, "Shlwapi.lib")
@@ -396,6 +397,52 @@ void KeepSameNamesApart(std::vector<RoboJob>& jobs) {
     }
 }
 
+// Compared by where the folders really are: a junction can name a source that
+// another job writes to.
+bool JobsInteract(Operation op, const std::vector<RoboJob>& jobs) {
+    if (jobs.size() < 2) return false;
+    for (const RoboJob& j : jobs)
+        if (j.runsFirst) return true; // it has to run before its folder
+    DirKeys keys;
+    using Paths = std::unordered_multimap<std::wstring, size_t>; // key -> job
+    Paths read, written;
+    // A drive root ends in a separator; the walk up below compares without one.
+    auto bare = [](std::wstring k) {
+        while (!k.empty() && k.back() == L'\\') k.pop_back();
+        return k;
+    };
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const RoboJob& j = jobs[i];
+        const std::wstring s = keys.Of(j.srcDir), d = keys.Of(j.dstDir);
+        if (j.files.empty()) {
+            read.emplace(bare(s), i);
+            written.emplace(bare(d), i);
+        }
+        for (size_t f = 0; f < j.files.size(); ++f) {
+            read.emplace(LowerCopy(JoinPath(s, j.files[f])), i);
+            written.emplace(LowerCopy(JoinPath(d, TargetName(j, f))), i);
+        }
+    }
+    if (op == Operation::Move) // taking away changes the source, too
+        written.insert(read.begin(), read.end());
+    // Is `k`, or a folder above it, another job's entry in `m`?
+    auto touches = [](const Paths& m, std::wstring k, size_t self) {
+        for (;;) {
+            const auto range = m.equal_range(k);
+            for (auto it = range.first; it != range.second; ++it)
+                if (it->second != self) return true;
+            const size_t cut = k.find_last_of(L'\\');
+            if (cut == std::wstring::npos) return false;
+            k.resize(cut);
+        }
+    };
+    for (const auto& e : read)
+        if (touches(written, e.first, e.second)) return true;
+    for (const auto& e : written)
+        if (touches(read, e.first, e.second)) return true;
+    return false;
+}
+
 PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror) {
     DirKeys keys;
     std::vector<std::wstring> srcKeys, dstKeys;
@@ -474,18 +521,14 @@ constexpr unsigned long long kTimeTolerance = 20000000ULL; // 2s in 100ns ticks
 
 // Definition lives in Robocopy.cpp next to the scan that depends on it; the
 // declaration is public (Robocopy.h) for the native engine.
-FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
-                       const FILETIME& srcTime, unsigned long long& dstSize) {
-    dstSize = 0;
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (!GetFileAttributesExW(Ext(dst).c_str(), GetFileExInfoStandard, &fa))
-        return FileClass::Lonely;
+static FileClass Compare(const DirListing::Entry& d, unsigned long long srcSize,
+                         const FILETIME& srcTime, unsigned long long& dstSize) {
     // A folder where the file belongs is never "the same", whatever its date.
-    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return FileClass::DiffNewer;
+    if (d.attr & FILE_ATTRIBUTE_DIRECTORY) return FileClass::DiffNewer;
 
-    dstSize = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    dstSize = d.size;
     unsigned long long a = FileTimeToU64(srcTime);
-    unsigned long long b = FileTimeToU64(fa.ftLastWriteTime);
+    unsigned long long b = FileTimeToU64(d.mtime);
     unsigned long long diff = (a > b) ? a - b : b - a;
 
     if (dstSize == srcSize && diff <= kTimeTolerance) return FileClass::Same;
@@ -493,6 +536,65 @@ FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
     // default and not excluded by /XO, so it belongs with the newer bucket.
     if (b > a && diff > kTimeTolerance) return FileClass::DiffOlder;
     return FileClass::DiffNewer;
+}
+
+FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
+                       const FILETIME& srcTime, unsigned long long& dstSize) {
+    dstSize = 0;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(Ext(dst).c_str(), GetFileExInfoStandard, &fa))
+        return FileClass::Lonely;
+    return Compare({fa.dwFileAttributes,
+                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow,
+                    fa.ftLastWriteTime},
+                   srcSize, srcTime, dstSize);
+}
+
+FileClass ClassifyFile(DirListing* listing, const std::wstring& dst,
+                       unsigned long long srcSize, const FILETIME& srcTime,
+                       unsigned long long& dstSize) {
+    DirListing::Entry e;
+    if (!listing || !listing->Find(dst, e))
+        return ClassifyFile(dst, srcSize, srcTime, dstSize);
+    dstSize = 0;
+    return Compare(e, srcSize, srcTime, dstSize);
+}
+
+void DirListing::Read() {
+    if (wanted_ < kMinWanted) return;
+    // Measured per entry on a share: 5 us listed, 42 us asked for by eight
+    // threads; locally 0.7 against 9.5. Up to eight times as many entries as
+    // files still pays, and 1000 entries fit a few round-trips anyway.
+    const size_t limit = wanted_ * 8 + 1000;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW(Ext(JoinPath(dir_, L"*")).c_str(), FindExInfoBasic,
+                                &fd, FindExSearchNameMatch, nullptr,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        // Checked before links are passed over: a folder full of them must not
+        // be read to its end after a cancel.
+        if (entries_.size() >= limit || (cancelled_ && cancelled_())) {
+            entries_.clear();
+            break;
+        }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        entries_.emplace(
+            fd.cFileName,
+            Entry{fd.dwFileAttributes,
+                  ((unsigned long long)fd.nFileSizeHigh << 32) | fd.nFileSizeLow,
+                  fd.ftLastWriteTime});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+bool DirListing::Find(const std::wstring& path, Entry& e) {
+    std::call_once(once_, [this] { Read(); });
+    if (entries_.empty()) return false;
+    auto it = entries_.find(path.substr(path.find_last_of(L'\\') + 1));
+    if (it == entries_.end()) return false;
+    e = it->second;
+    return true;
 }
 
 namespace {
@@ -556,6 +658,8 @@ struct ScanFileItem {
     std::wstring src, dst;
     unsigned long long size;
     FILETIME mtime;
+    std::shared_ptr<DirListing> listing; // of the destination folder
+    bool selected = false; // picked one by one: size and date still to be read
 };
 
 using ScanQueue = BatchQueue<ScanFileItem>;
@@ -564,6 +668,24 @@ using ScanQueue = BatchQueue<ScanFileItem>;
 // 100k-file directory would land as ONE batch on ONE of the 8 workers while
 // the other 7 idle — on exactly the latency-bound load this pool exists for.
 constexpr size_t kScanBatchFiles = 256;
+
+// Hand one destination folder's files to the pool.
+void PushForScan(std::vector<ScanFileItem>& files,
+                 std::shared_ptr<DirListing> listing, ScanQueue& queue) {
+    if (files.empty()) return;
+    std::vector<ScanFileItem> batch;
+    for (auto& f : files) {
+        f.listing = listing;
+        batch.push_back(std::move(f));
+        if (batch.size() >= kScanBatchFiles) { queue.Push(std::move(batch)); batch = {}; }
+    }
+    if (!batch.empty()) queue.Push(std::move(batch));
+    files = {};
+}
+
+std::function<bool()> Stop(const ScanProgress* prog) {
+    return [prog] { return prog && prog->cancel.load(std::memory_order_relaxed) != 0; };
+}
 
 // Walk one tree, pushing per-directory batches of files that still need the
 // destination stat. Files under a missing destination dir are accounted
@@ -576,10 +698,11 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
     HANDLE h = FindFirstFileExW(Ext(srcDir + L"\\*").c_str(), FindExInfoBasic,
                                 &fd, FindExSearchNameMatch, nullptr, 0);
     if (h == INVALID_HANDLE_VALUE) return; // the copy walk reports it
-    std::vector<ScanFileItem> batch;
-    auto flush = [&] {
-        if (!batch.empty()) { queue.Push(std::move(batch)); batch = {}; }
-    };
+    // Subfolders follow after the files: the listing has to know how many files
+    // it serves before the first batch leaves, and this way only one folder's
+    // files are held back, not those of all its parents.
+    std::vector<ScanFileItem> files;
+    std::vector<std::wstring> subdirs;
     do {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
@@ -591,10 +714,7 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
         if (depth == 0 && SkipsAtRoot(srcDir, fd.cFileName)) continue;
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            std::wstring src = acutil::JoinPath(srcDir, fd.cFileName);
-            std::wstring dst = acutil::JoinPath(dstDir, fd.cFileName);
-            bool childDst = dstExists && IsDirectory(dst);
-            WalkForScan(src, dst, lonelyAcc, prog, queue, depth + 1, childDst);
+            subdirs.push_back(fd.cFileName);
         } else {
             if (prog) prog->files.fetch_add(1, std::memory_order_relaxed);
             unsigned long long size =
@@ -604,15 +724,22 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
                 // class, so the fast path builds no strings at all.
                 Account(lonelyAcc, FileClass::Lonely, size, 0, L"", L"");
             } else {
-                batch.push_back(ScanFileItem{acutil::JoinPath(srcDir, fd.cFileName),
+                files.push_back(ScanFileItem{acutil::JoinPath(srcDir, fd.cFileName),
                                              acutil::JoinPath(dstDir, fd.cFileName),
-                                             size, fd.ftLastWriteTime});
-                if (batch.size() >= kScanBatchFiles) flush();
+                                             size, fd.ftLastWriteTime, nullptr});
             }
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    flush();
+    PushForScan(files,
+                std::make_shared<DirListing>(dstDir, files.size(), Stop(prog)), queue);
+    for (const std::wstring& name : subdirs) {
+        if (prog && prog->cancel.load(std::memory_order_relaxed)) return;
+        std::wstring dst = acutil::JoinPath(dstDir, name);
+        const bool childDst = dstExists && IsDirectory(dst);
+        WalkForScan(acutil::JoinPath(srcDir, name), dst, lonelyAcc, prog, queue,
+                    depth + 1, childDst);
+    }
 }
 
 void MergeScan(ScanResult& into, ScanResult& from) {
@@ -651,12 +778,27 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs, ScanProgress* prog) {
                 for (auto& it : batch) {
                     if (prog && prog->cancel.load(std::memory_order_relaxed))
                         return;
+                    if (it.selected) {
+                        WIN32_FILE_ATTRIBUTE_DATA fa{};
+                        if (!GetFileAttributesExW(Ext(it.src).c_str(),
+                                                  GetFileExInfoStandard, &fa))
+                            continue; // the engine reports it
+                        it.size = ((unsigned long long)fa.nFileSizeHigh << 32) |
+                                  fa.nFileSizeLow;
+                        it.mtime = fa.ftLastWriteTime;
+                    }
                     unsigned long long dstSize = 0;
-                    FileClass fc =
-                        ClassifyFile(it.dst, it.size, it.mtime, dstSize);
+                    FileClass fc = ClassifyFile(it.listing.get(), it.dst, it.size,
+                                                it.mtime, dstSize);
                     Account(local[t], fc, it.size, dstSize, it.src, it.dst);
                 }
         });
+
+    // Jobs that put selected files into the same folder share its listing.
+    std::unordered_map<std::wstring, size_t> wanted;
+    for (const RoboJob& job : jobs)
+        if (!job.files.empty()) wanted[job.dstDir] += job.files.size();
+    std::unordered_map<std::wstring, std::shared_ptr<DirListing>> listings;
 
     for (const RoboJob& job : jobs) {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
@@ -669,20 +811,19 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs, ScanProgress* prog) {
             WalkForScan(job.srcDir, job.dstDir, r, prog, queue, 0,
                         IsDirectory(job.dstDir));
         } else {
+            std::vector<ScanFileItem> files;
             for (size_t i = 0; i < job.files.size(); ++i) {
-                const std::wstring& f = job.files[i];
                 if (prog) prog->files.fetch_add(1, std::memory_order_relaxed);
-                std::wstring src = acutil::JoinPath(job.srcDir, f);
-                std::wstring dst = acutil::JoinPath(job.dstDir, TargetName(job, i));
-                WIN32_FILE_ATTRIBUTE_DATA fa{};
-                if (!GetFileAttributesExW(Ext(src).c_str(), GetFileExInfoStandard, &fa))
-                    continue;
-                unsigned long long size =
-                    ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-                unsigned long long dstSize = 0;
-                FileClass fc = ClassifyFile(dst, size, fa.ftLastWriteTime, dstSize);
-                Account(r, fc, size, dstSize, src, dst);
+                files.push_back(ScanFileItem{
+                    acutil::JoinPath(job.srcDir, job.files[i]),
+                    acutil::JoinPath(job.dstDir, TargetName(job, i)), 0, {},
+                    nullptr, true});
             }
+            auto& listing = listings[job.dstDir];
+            if (!listing)
+                listing = std::make_shared<DirListing>(job.dstDir, wanted[job.dstDir],
+                                                       Stop(prog));
+            PushForScan(files, listing, queue);
         }
     }
 
@@ -763,6 +904,9 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
     HANDLE h = FindFirstFileExW(Ext(dstDir + L"\\*").c_str(), FindExInfoBasic,
                                 &fd, FindExSearchNameMatch, nullptr, 0);
     if (h == INVALID_HANDLE_VALUE) return;
+    // The source twin is read whole, not entry by entry. Its size is unknown
+    // here, but the copy walk has just read it as well, so no limit applies.
+    DirListing source(srcDir, SIZE_MAX / 16, Stop(prog));
     do {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
@@ -785,7 +929,11 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
         // MUST be \\?\-prefixed: a long src path reading as INVALID here would
         // mark an existing source entry as "extra" and DELETE its destination
         // twin during the purge — destination data loss in the safest op.
-        DWORD sa = GetFileAttributesW(Ext(src).c_str());
+        // The listing may only confirm that an entry exists. "Missing" is
+        // always asked for by name.
+        DirListing::Entry se;
+        DWORD sa = source.Find(src, se) ? se.attr
+                                        : GetFileAttributesW(Ext(src).c_str());
         if (sa == INVALID_FILE_ATTRIBUTES) {
             if (IsAbsent(src)) out.push_back(dst); // not in the source at all
             continue;

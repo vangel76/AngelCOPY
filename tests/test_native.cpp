@@ -1427,6 +1427,211 @@ static void TestPathHelpers() {
           "characters NTFS keeps apart stay apart");
 }
 
+// ---- folder listings and the shared pool ------------------------------------
+
+// In a case-sensitive folder a listed "Readme" says nothing about "README".
+static void TestListingCaseSensitive() {
+    printf("Folder listing in a case-sensitive folder:\n");
+    std::wstring b = g_root + L"\\listcase";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst"});
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + b + L"\\dst\" enable");
+    std::vector<std::wstring> sel;
+    for (const wchar_t* n : {L"README", L"b", L"c", L"d"}) {
+        sel.push_back(b + L"\\src\\" + n);
+        WriteFileText(sel.back(), "text", 0);
+    }
+    CopyFileW(sel[0].c_str(), (b + L"\\dst\\Readme").c_str(), FALSE);
+    if (Exists(b + L"\\dst\\README")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        Counts c;
+        RunPlan(Operation::Copy, b + L"\\dst", sel, c);
+        check(c.files == 4 && c.skips == 0 && Exists(b + L"\\dst\\README") &&
+                  Exists(b + L"\\dst\\Readme"),
+              "the other spelling is not taken for the file");
+    }
+    DirListing stop(b + L"\\src", 4, [] { return true; });
+    DirListing::Entry e;
+    check(!stop.Find(b + L"\\src\\b", e), "a cancelled listing finds nothing");
+
+    MakeDirs({b + L"\\links"});
+    for (int i = 0; i < 5; ++i)
+        Shell(L"mklink /J \"" + b + L"\\links\\" + std::to_wstring(i) + L"\" \"" + b +
+              L"\\src\"");
+    int asked = 0; // "." and ".." come first, then the links
+    DirListing links(b + L"\\links", 5, [&asked] { return ++asked >= 3; });
+    links.Find(b + L"\\links\\0", e);
+    check(asked == 3, "  also while it passes over links");
+    for (int i = 0; i < 5; ++i)
+        Shell(L"rd \"" + b + L"\\links\\" + std::to_wstring(i) + L"\"");
+    RmTree(b);
+}
+
+static void TestDirListing() {
+    printf("Folder listing gives the same verdicts as single queries:\n");
+    std::wstring b = g_root + L"\\listing";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst", b + L"\\dst\\src"});
+    const std::wstring S = b + L"\\src\\", D = b + L"\\dst\\src\\";
+    const char* text[] = {"a", "bb", "ccc"};
+    std::vector<std::wstring> names;
+    for (int i = 0; i < 300; ++i) {
+        const std::wstring n = L"\x00C4 file " + std::to_wstring(i) + L".TXT";
+        names.push_back(n);
+        WriteFileText(S + n, text[i % 3], -(i % 5) * 3);
+        // Missing, identical, differing in size, older, newer; other case.
+        if (i % 4)
+            WriteFileText(D + (i % 2 ? n : L"\x00E4 FILE " + std::to_wstring(i) + L".txt"),
+                          text[(i / 4) % 3], -((i / 7) % 5) * 3);
+    }
+    WriteFileText(S + L"folder-there", "x", 0);
+    MakeDirs({D + L"folder-there"});
+    WriteFileText(S + L"a very long name.dat", "x", 0);
+    WriteFileText(D + L"a very long name.dat", "x", 0);
+    names.push_back(L"folder-there");
+    names.push_back(L"a very long name.dat");
+    names.push_back(L"AVERYL~1.DAT"); // short name: never in a listing
+    DirListing listing(b + L"\\dst\\src", names.size()), tooFew(b + L"\\dst\\src", 1),
+        gone(b + L"\\nothing", 500);
+    int differ = 0, hits = 0;
+    int seen[4]{};
+    for (const auto& n : names) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!GetFileAttributesExW((S + n).c_str(), GetFileExInfoStandard, &fa)) continue;
+        unsigned long long a = 0, c = 0, d = 0, e = 0;
+        DirListing::Entry entry;
+        hits += listing.Find(D + n, entry);
+        const FileClass want = ClassifyFile(D + n, fa.nFileSizeLow, fa.ftLastWriteTime, a);
+        ++seen[(int)want];
+        differ += ClassifyFile(&listing, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, c) != want ||
+                  a != c;
+        differ += ClassifyFile(&tooFew, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, d) != want;
+        differ += ClassifyFile(&gone, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, e) != want;
+    }
+    check(differ == 0, "all four classes, umlauts, a folder, a short name");
+    // Other spellings are not answered from the listing: 150 exact names exist.
+    check(seen[0] > 20 && seen[1] > 5 && seen[2] > 20 && seen[3] > 20 && hits >= 151,
+          "  every class occurs and the listing was used");
+    // Files that appear after the listing was read must still be found.
+    WriteFileText(D + names[0], text[0], 0);
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    GetFileAttributesExW((S + names[0]).c_str(), GetFileExInfoStandard, &fa);
+    unsigned long long ds = 0;
+    check(ClassifyFile(&listing, D + names[0], fa.nFileSizeLow, fa.ftLastWriteTime, ds) !=
+              FileClass::Lonely,
+          "a file missing from the listing is asked for by name");
+    RmTree(b);
+}
+
+static void TestManyJobs() {
+    printf("Many selected items in one run:\n");
+    std::wstring b = g_root + L"\\jobs";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst", b + L"\\dst\\d5"});
+    std::vector<std::wstring> sel;
+    for (int i = 0; i < 30; ++i) {
+        const std::wstring d = b + L"\\src\\d" + std::to_wstring(i);
+        MakeDirs({d, d + L"\\sub", d + L"\\empty"});
+        for (int f = 0; f < 5; ++f)
+            WriteFileText(d + L"\\sub\\" + std::to_wstring(f), "12345", 0);
+        sel.push_back(d);
+    }
+    for (int i = 0; i < 300; ++i) {
+        sel.push_back(b + L"\\src\\f" + std::to_wstring(i));
+        WriteFileText(sel.back(), "123", 0);
+    }
+    WriteFilled(b + L"\\src\\big", 40ull << 20, 0x5A, 0);
+    sel.push_back(b + L"\\src\\big");
+    {
+        auto jobs = PlanJobs(Operation::Copy, b + L"\\dst", sel);
+        ScanResult s = ScanJobs(jobs);
+        Counts c;
+        int rc = RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, c.Sink());
+        check(rc == 1 && c.errors == 0 && s.lonelyFiles == 451 && c.files == 451 &&
+                  s.lonelyBytes == c.bytes,
+              "copy: scan and engine agree on files and bytes");
+        check(SizeOf(b + L"\\dst\\big") == (40ull << 20) && IsDir(b + L"\\dst\\d29\\empty"),
+              "  big file and empty folders included");
+        Counts again;
+        rc = RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, again.Sink());
+        check(rc == 0 && again.skips == 451, "copying again skips everything");
+    }
+    {
+        // Existing targets, so nothing is a plain rename; one file can't go.
+        for (int i = 0; i < 30; ++i)
+            for (int f = 0; f < 5; ++f)
+                WriteFileText(b + L"\\dst\\d" + std::to_wstring(i) + L"\\sub\\" +
+                                  std::to_wstring(f), "old", -5);
+        HANDLE h = CreateFileW((b + L"\\src\\d7\\sub\\2").c_str(), GENERIC_READ, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        std::vector<std::wstring> folders(sel.begin(), sel.begin() + 30);
+        Counts c;
+        int rc = RunPlan(Operation::Move, b + L"\\dst", folders, c);
+        CloseHandle(h);
+        int left = 0;
+        for (const auto& d : folders) left += Exists(d);
+        check(rc == 8 && c.errors == 1 && c.files == 149, "move: one locked file, one error");
+        check(left == 1 && Exists(b + L"\\src\\d7\\sub\\2") &&
+                  !Exists(b + L"\\src\\d7\\empty"),
+              "  only that file's folder stays behind");
+    }
+    RmTree(b);
+}
+
+static void TestJobOrder() {
+    printf("Items that depend on each other keep their order:\n");
+    std::wstring b = g_root + L"\\order";
+    // x\n becomes "n - Copy" while y\n goes over x\n. The big file would run last
+    // in a shared pool, after the small one has already replaced it.
+    RmTree(b);
+    MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\x\\n", b + L"\\y\\n"});
+    WriteFilled(b + L"\\x\\n\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\f", "newer", 0);
+    Counts c;
+    bool ok = RunPlan(Operation::Copy, b + L"\\x", {b + L"\\x\\n", b + L"\\y\\n"}, c) == 1 &&
+              SizeOf(b + L"\\x\\n - Copy\\f") == (40ull << 20) &&
+              ReadText(b + L"\\x\\n\\f") == "newer";
+    check(ok, "a folder is copied before another item overwrites it");
+
+    // The same, with the first folder named through a junction.
+    RmTree(b);
+    MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\links", b + L"\\x\\n", b + L"\\y\\n"});
+    WriteFilled(b + L"\\x\\n\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\f", "newer", 0);
+    Shell(L"mklink /J \"" + b + L"\\links\\backup\" \"" + b + L"\\x\\n\"");
+    Counts j;
+    check(RunPlan(Operation::Copy, b + L"\\x", {b + L"\\links\\backup", b + L"\\y\\n"}, j) == 1 &&
+              SizeOf(b + L"\\x\\backup\\f") == (40ull << 20) &&
+              ReadText(b + L"\\x\\n\\f") == "newer",
+          "  also if a junction names what is overwritten");
+    Shell(L"rd \"" + b + L"\\links\\backup\"");
+
+    // And through one of two junctions "A" and "a" in a case-sensitive folder.
+    RmTree(b);
+    const std::wstring P = b + L"\\P", out = b + L"\\out";
+    MakeDirs({b, P, b + L"\\other", b + L"\\other\\first", out, out + L"\\n",
+              out + L"\\n\\backup", b + L"\\y", b + L"\\y\\n", b + L"\\y\\n\\backup"});
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + P + L"\" enable");
+    Shell(L"mklink /J \"" + P + L"\\A\" \"" + b + L"\\other\"");
+    Shell(L"mklink /J \"" + P + L"\\a\" \"" + out + L"\\n\"");
+    WriteFilled(out + L"\\n\\backup\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\backup\\f", "newer", 0);
+    if (!Exists(P + L"\\A\\first") || !Exists(P + L"\\a\\backup")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        Counts k;
+        check(RunPlan(Operation::Copy, out,
+                      {P + L"\\A\\first", P + L"\\a\\backup", b + L"\\y\\n"}, k) == 1 &&
+                  SizeOf(out + L"\\backup\\f") == (40ull << 20) &&
+                  ReadText(out + L"\\n\\backup\\f") == "newer",
+              "  also if two junctions differ only in case");
+    }
+    Shell(L"rd \"" + P + L"\\A\"");
+    Shell(L"rd \"" + P + L"\\a\"");
+    RmTree(b);
+}
+
 int wmain() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
@@ -1469,6 +1674,10 @@ int wmain() {
     TestStreams();
     TestLinkRoot();
     TestReadonlyDirs();
+    TestDirListing();
+    TestListingCaseSensitive();
+    TestManyJobs();
+    TestJobOrder();
     TestLinkRenameWithExclusions();
 
     RmTree(g_root);
