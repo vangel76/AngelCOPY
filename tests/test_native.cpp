@@ -1425,6 +1425,17 @@ static void TestListingCaseSensitive() {
     DirListing stop(b + L"\\src", 4, [] { return true; });
     DirListing::Entry e;
     check(!stop.Find(b + L"\\src\\b", e), "a cancelled listing finds nothing");
+
+    MakeDirs({b + L"\\links"});
+    for (int i = 0; i < 5; ++i)
+        Shell(L"mklink /J \"" + b + L"\\links\\" + std::to_wstring(i) + L"\" \"" + b +
+              L"\\src\"");
+    int asked = 0; // "." and ".." come first, then the links
+    DirListing links(b + L"\\links", 5, [&asked] { return ++asked >= 3; });
+    links.Find(b + L"\\links\\0", e);
+    check(asked == 3, "  also while it passes over links");
+    for (int i = 0; i < 5; ++i)
+        Shell(L"rd \"" + b + L"\\links\\" + std::to_wstring(i) + L"\"");
     RmTree(b);
 }
 
@@ -1566,6 +1577,29 @@ static void TestJobOrder() {
               ReadText(b + L"\\x\\n\\f") == "newer",
           "  also if a junction names what is overwritten");
     Shell(L"rd \"" + b + L"\\links\\backup\"");
+
+    // And through one of two junctions "A" and "a" in a case-sensitive folder.
+    RmTree(b);
+    const std::wstring P = b + L"\\P", out = b + L"\\out";
+    MakeDirs({b, P, b + L"\\other", b + L"\\other\\first", out, out + L"\\n",
+              out + L"\\n\\backup", b + L"\\y", b + L"\\y\\n", b + L"\\y\\n\\backup"});
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + P + L"\" enable");
+    Shell(L"mklink /J \"" + P + L"\\A\" \"" + b + L"\\other\"");
+    Shell(L"mklink /J \"" + P + L"\\a\" \"" + out + L"\\n\"");
+    WriteFilled(out + L"\\n\\backup\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\backup\\f", "newer", 0);
+    if (!Exists(P + L"\\A\\first") || !Exists(P + L"\\a\\backup")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        Counts k;
+        check(RunPlan(Operation::Copy, out,
+                      {P + L"\\A\\first", P + L"\\a\\backup", b + L"\\y\\n"}, k) == 1 &&
+                  SizeOf(out + L"\\backup\\f") == (40ull << 20) &&
+                  ReadText(out + L"\\n\\backup\\f") == "newer",
+              "  also if two junctions differ only in case");
+    }
+    Shell(L"rd \"" + P + L"\\A\"");
+    Shell(L"rd \"" + P + L"\\a\"");
     RmTree(b);
 }
 

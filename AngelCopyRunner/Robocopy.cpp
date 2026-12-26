@@ -550,11 +550,13 @@ void DirListing::Read() {
                                 FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        // Checked before links are passed over: a folder full of them must not
+        // be read to its end after a cancel.
         if (entries_.size() >= limit || (cancelled_ && cancelled_())) {
             entries_.clear();
             break;
         }
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         entries_.emplace(
             fd.cFileName,
             Entry{fd.dwFileAttributes,
