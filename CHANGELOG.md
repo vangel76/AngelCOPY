@@ -7,7 +7,7 @@ project aims to follow [Semantic Versioning](https://semver.org/).
 ## [Unreleased]
 
 ### Changed
-- **Checking what is already there is 5 to 15 times as fast.** Repeating a copy
+- **Checking what is already there is 3 to 15 times as fast.** Repeating a copy
   or mirror reads each destination folder once instead of asking for every file.
 - **Copying many selected folders is about 3 times as fast.** They share one
   pool of threads instead of starting one each.
