@@ -286,15 +286,27 @@ int wmain(int argc, wchar_t** argv) {
     // A mirror keeps the source's names, so it refuses equal ones instead.
     if (!sync) KeepSameNamesApart(jobs);
     // Renaming a selected link is safe wherever it goes, even into the folder it
-    // points at, which PlanOk would refuse for copying its contents.
-    if (op == Operation::Move)
-        jobs.erase(std::remove_if(jobs.begin(), jobs.end(), [](const RoboJob& j) {
-                       const DWORD a = GetFileAttributesW(
-                           acutil::ExtLongPath(j.srcDir).c_str());
-                       return a != INVALID_FILE_ATTRIBUTES &&
-                              (a & FILE_ATTRIBUTE_REPARSE_POINT) &&
-                              TryQuickRenameMove(j);
-                   }), jobs.end());
+    // points at, which PlanOk would refuse for copying its contents. Everything
+    // else is checked first: a refusal must leave the whole selection alone.
+    if (op == Operation::Move) {
+        auto isLink = [](const RoboJob& j) {
+            const DWORD a = GetFileAttributesW(acutil::ExtLongPath(j.srcDir).c_str());
+            return j.files.empty() && a != INVALID_FILE_ATTRIBUTES &&
+                   (a & FILE_ATTRIBUTE_REPARSE_POINT);
+        };
+        std::vector<RoboJob> rest, renamed;
+        for (const RoboJob& j : jobs)
+            if (!isLink(j)) rest.push_back(j);
+        if (!PlanOk(rest, sync, consoleMode)) return 3; // nothing touched
+        rest.clear();
+        for (const RoboJob& j : jobs)
+            (isLink(j) && TryQuickRenameMove(j) ? renamed : rest).push_back(j);
+        jobs = std::move(rest);
+        if (CheckJobs(jobs, sync).problem != PlanProblem::None)
+            for (const RoboJob& j : renamed)
+                MoveFileExW(acutil::ExtLongPath(j.dstDir).c_str(),
+                            acutil::ExtLongPath(j.srcDir).c_str(), 0);
+    }
     if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
 
     // GUI runs collect the scan's per-file verdicts, so the copy phase
