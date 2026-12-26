@@ -541,6 +541,8 @@ build.bat                                             REM -> dist\*.dll, *.exe
   a link, inside a skipped cache folder) or that is reached through a selected
   link keeps its own job and runs first (`RoboJob::runsFirst`). Exclusions
   therefore change the plan: `main` plans again after the Unreal prompt.
+  Selected paths are matched with `acutil::SameEntry` (another spelling, same
+  entry), never by the exact string.
 - **Every command-line argument to the runner is quoted with `QuoteArg`**
   (Common.cpp), which doubles a trailing run of backslashes. A drive-root target
   ("D:\") otherwise becomes `"D:\"`, whose `\"` is an escaped quote that merges
