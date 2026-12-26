@@ -9,6 +9,7 @@
 #include <map>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace angelcopy {
@@ -193,11 +194,30 @@ struct TargetInfo {
     DWORD attr = INVALID_FILE_ATTRIBUTES;
     DWORD error = 0;
     unsigned long long size = 0;
+    bool mayBeCovered = false; // by name alone: a duplicate, or under another item
     bool covered = false; // listed twice, or a selected folder's walk gets it
     size_t wave = 0;      // higher goes first: it is reached through a link
     bool isDir() const { return (attr & FILE_ATTRIBUTE_DIRECTORY) != 0; }
     bool isLink() const { return (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0; }
 };
+
+std::wstring Parent(const std::wstring& p) {
+    const size_t cut = p.find_last_of(L'\\');
+    if (cut == std::wstring::npos || cut == 0) return {};
+    std::wstring up = p.substr(0, cut);
+    if (up.size() == 2 && up[1] == L':') up += L'\\';
+    return up.size() < p.size() ? up : std::wstring();
+}
+
+// Lookup key for paths that may name the same entry. LowerCopy only knows ASCII
+// here, but the disk folds other letters too. SameEntry has the last word.
+std::wstring PathKey(const std::wstring& p) {
+    std::wstring k = p;
+    if (!p.empty())
+        LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_UPPERCASE, p.c_str(),
+                      (int)p.size(), &k[0], (int)k.size(), nullptr, nullptr, 0);
+    return k;
+}
 
 // `found` (optional) is told about each item as it comes in, on any thread.
 std::vector<TargetInfo> StatTargets(
@@ -209,6 +229,13 @@ std::vector<TargetInfo> StatTargets(
         std::wstring t = StripSep(raw);
         if (!t.empty()) { info.emplace_back(); info.back().path = std::move(t); }
     }
+    std::unordered_set<std::wstring> keys;
+    for (TargetInfo& t : info)
+        t.mayBeCovered = !keys.insert(PathKey(t.path)).second;
+    for (TargetInfo& t : info)
+        for (std::wstring up = Parent(PathKey(t.path));
+             !up.empty() && !t.mayBeCovered; up = Parent(up))
+            t.mayBeCovered = keys.count(up) != 0;
     std::atomic<size_t> next{0};
     auto work = [&] {
         for (size_t i; (i = next.fetch_add(1)) < info.size();) {
@@ -260,25 +287,19 @@ bool SameEntry(const std::wstring& a, const std::wstring& b) {
     return true;
 }
 
-std::wstring Parent(const std::wstring& p) {
-    const size_t cut = p.find_last_of(L'\\');
-    if (cut == std::wstring::npos || cut == 0) return {};
-    std::wstring up = p.substr(0, cut);
-    if (up.size() == 2 && up[1] == L':') up += L'\\';
-    return up.size() < p.size() ? up : std::wstring();
-}
-
 // The one reading of a selection, shared by the count and the delete (search
 // results can offer an item twice, or a folder together with its contents).
 // Marks what another item already takes care of, and what must go before the
 // rest because a selected link, or a link inside a selected folder, leads to it:
 // a walk never enters a link, and once the link is gone the path is too.
-void PlanSelection(std::vector<TargetInfo>& info) {
+// False if cancelled: the marks are incomplete then.
+bool PlanSelection(std::vector<TargetInfo>& info,
+                   const std::function<bool()>& cancelled) {
     using ByPath = std::unordered_map<std::wstring, std::vector<size_t>>;
     ByPath named, folders;
     auto find = [&info](const ByPath& m,
                         const std::wstring& path) -> const TargetInfo* {
-        auto it = m.find(acutil::LowerCopy(path));
+        auto it = m.find(PathKey(path));
         if (it != m.end())
             for (size_t i : it->second)
                 if (SameEntry(info[i].path, path)) return &info[i];
@@ -286,20 +307,25 @@ void PlanSelection(std::vector<TargetInfo>& info) {
     };
     for (size_t i = 0; i < info.size(); ++i) {
         TargetInfo& t = info[i];
+        if (cancelled()) return false;
         if (find(named, t.path)) { t.covered = true; continue; }
-        const std::wstring key = acutil::LowerCopy(t.path);
+        const std::wstring key = PathKey(t.path);
         named[key].push_back(i);
         if (t.attr != INVALID_FILE_ATTRIBUTES && t.isDir()) folders[key].push_back(i);
     }
-    if (folders.empty()) return;
+    if (folders.empty()) return true;
 
     std::unordered_map<std::wstring, bool> links; // asked once per folder
     auto isLink = [&links](const std::wstring& dir) {
         auto it = links.find(dir);
         if (it != links.end()) return it->second;
         const DWORD a = GetFileAttributesW(Ext(dir).c_str());
-        const bool link = a != INVALID_FILE_ATTRIBUTES &&
-                          (a & FILE_ATTRIBUTE_REPARSE_POINT);
+        // A folder that cannot be queried may be a link: what lies behind it
+        // goes first, on its own.
+        const DWORD e = a == INVALID_FILE_ATTRIBUTES ? GetLastError() : 0;
+        const bool link = a == INVALID_FILE_ATTRIBUTES
+                              ? e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND
+                              : (a & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
         return links.emplace(dir, link).first->second;
     };
     for (TargetInfo& t : info) {
@@ -307,6 +333,7 @@ void PlanSelection(std::vector<TargetInfo>& info) {
         bool viaLink = false;
         std::vector<std::wstring> between; // folders not yet asked for a link
         for (std::wstring up = Parent(t.path); !up.empty(); up = Parent(up)) {
+            if (cancelled()) return false;
             if (const TargetInfo* f = find(folders, up)) {
                 for (const auto& dir : between) viaLink = isLink(dir) || viaLink;
                 between.clear();
@@ -317,6 +344,7 @@ void PlanSelection(std::vector<TargetInfo>& info) {
             between.push_back(up);
         }
     }
+    return true;
 }
 
 // Deletes one wave of the selection on one pool; returns when all of it is done,
@@ -484,28 +512,29 @@ DeleteScan ScanDelete(const std::vector<std::wstring>& targets,
     auto cancelled = [prog] {
         return prog && prog->cancel.load(std::memory_order_relaxed) != 0;
     };
-    // One selected item in the live counter, or (sign -1) out of it again.
-    auto tally = [prog](const TargetInfo& t, int sign) {
+    // One selected item into the live counter. It only ever goes up.
+    auto tally = [prog](const TargetInfo& t) {
         if (!prog || t.attr == INVALID_FILE_ATTRIBUTES) return;
-        const auto one = static_cast<unsigned long long>(sign);
         if (t.isDir()) {
-            prog->dirs.fetch_add(one, std::memory_order_relaxed);
+            prog->dirs.fetch_add(1, std::memory_order_relaxed);
         } else {
-            prog->files.fetch_add(one, std::memory_order_relaxed);
-            prog->bytes.fetch_add(one * t.size, std::memory_order_relaxed);
+            prog->files.fetch_add(1, std::memory_order_relaxed);
+            prog->bytes.fetch_add(t.size, std::memory_order_relaxed);
         }
     };
     // Counted while the queries run, so a slow target does not sit at zero.
-    std::vector<TargetInfo> info = StatTargets(
-        targets, cancelled, [&tally](const TargetInfo& t) { tally(t, 1); });
-    if (cancelled()) return s;
-    PlanSelection(info);
+    // Items another one may cover wait until that is decided.
+    std::vector<TargetInfo> info =
+        StatTargets(targets, cancelled, [&tally](const TargetInfo& t) {
+            if (!t.mayBeCovered) tally(t);
+        });
+    if (cancelled() || !PlanSelection(info, cancelled)) return s;
     for (const TargetInfo& t : info) {
         s.sample.push_back(BaseName(t.path));
         if (t.attr == INVALID_FILE_ATTRIBUTES) continue;
-        if (t.covered) {
-            tally(t, -1); // counted with the item that covers it
-        } else if (t.isDir()) {
+        if (t.covered) continue; // counted with the item that covers it
+        if (t.mayBeCovered) tally(t);
+        if (t.isDir()) {
             s.dirs += 1;
             if (!t.isLink())
                 work.q.push_back(ScanWork::Entry{t.path, 0}); // pre-pool: no lock yet
@@ -529,11 +558,11 @@ DeleteScan ScanDelete(const std::vector<std::wstring>& targets,
 }
 
 int DeleteTargets(const std::vector<std::wstring>& targets, const DeleteSink& sink) {
-    std::vector<TargetInfo> info =
-        StatTargets(targets, [&sink] { return Cancelled(sink); });
+    const auto cancelled = [&sink] { return Cancelled(sink); };
+    std::vector<TargetInfo> info = StatTargets(targets, cancelled);
     // An interrupted delete is not a complete one.
     if (Cancelled(sink)) return info.empty() ? 0 : 8;
-    PlanSelection(info);
+    if (!PlanSelection(info, cancelled)) return 8;
 
     std::map<size_t, std::vector<const TargetInfo*>, std::greater<size_t>> waves;
     for (const TargetInfo& t : info)

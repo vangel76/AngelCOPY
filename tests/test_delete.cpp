@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <mutex>
+#include <thread>
 
 using namespace angelcopy;
 
@@ -251,6 +252,80 @@ int wmain() {
               "its target is untouched");
         check(rc == 8 && c.errors.size() == 2, "  and the change is reported");
         RemoveDirectoryW((b + L"\\B").c_str());
+    }
+
+    printf("Junction and path that differ in the case of a non-ASCII letter:\n");
+    for (int order = 0; order < 2; ++order) {
+        const std::wstring b = Dir(root + L"\\umlaut" + std::to_wstring(order));
+        const std::wstring T = Dir(b + L"\\T"), J = b + L"\\\u00C4";
+        Write(T + L"\\f");
+        Shell(L"mklink /J \"" + J + L"\" \"" + T + L"\"");
+        std::vector<std::wstring> sel{b + L"\\\u00E4\\f", J};
+        if (order) std::reverse(sel.begin(), sel.end());
+        Counts c;
+        int rc = DeleteTargets(sel, c.Sink());
+        check(rc == 0 && c.errors.empty() && !Exists(T + L"\\f") && !Exists(J),
+              order ? "link listed first: the file goes before it"
+                    : "link listed last: the file goes before it");
+    }
+
+    printf("A folder on the way cannot be queried:\n");
+    {
+        const std::wstring b = Dir(root + L"\\noattr"), T = Dir(b + L"\\T"),
+                           p = Dir(b + L"\\p"), j = p + L"\\j";
+        Write(T + L"\\f");
+        Shell(L"mklink /J \"" + j + L"\" \"" + T + L"\"");
+        Shell(L"icacls \"" + j + L"\" /L /deny *S-1-1-0:(RA)");
+        Shell(L"icacls \"" + p + L"\" /deny *S-1-1-0:(RD)");
+        if (Exists(j) || !Exists(j + L"\\f")) {
+            printf("  [SKIP] this machine cannot hide the junction's attributes\n");
+        } else {
+            Counts c;
+            int rc = DeleteTargets({p, j + L"\\f"}, c.Sink());
+            check(rc == 8 && !Exists(T + L"\\f"),
+                  "the selected file behind it is not left to the folder's walk");
+        }
+        Shell(L"icacls \"" + p + L"\" /remove:d *S-1-1-0");
+        Shell(L"icacls \"" + j + L"\" /L /remove:d *S-1-1-0");
+    }
+
+    printf("Live count of a folder selected with its files:\n");
+    {
+        const std::wstring b = Dir(root + L"\\mono");
+        std::vector<std::wstring> sel{b};
+        for (int i = 0; i < 3000; ++i) {
+            sel.push_back(b + L"\\" + std::to_wstring(i));
+            Write(sel.back());
+        }
+        ScanProgress prog;
+        std::atomic<bool> done{false};
+        bool fell = false;
+        std::thread watch([&] {
+            unsigned long long last = 0;
+            while (!done) {
+                const unsigned long long now = prog.files;
+                if (now < last) fell = true;
+                last = now;
+            }
+        });
+        DeleteScan s = ScanDelete(sel, &prog);
+        done = true;
+        watch.join();
+        check(!fell && prog.files == 3000 && s.files == 3000, "never goes down");
+    }
+
+    printf("Cancel while the selection is being sorted out:\n");
+    {
+        const std::wstring b = Dir(root + L"\\cancelplan"), d = Dir(b + L"\\d");
+        Write(d + L"\\f");
+        Write(b + L"\\x");
+        Counts c;
+        DeleteSink s = c.Sink();
+        std::atomic<int> asked{0};
+        s.cancelled = [&asked] { return ++asked > 4; }; // 3 queries, 1 check after
+        int rc = DeleteTargets({d, d + L"\\f", b + L"\\x"}, s);
+        check(rc == 8 && c.files == 0 && Exists(d + L"\\f") && Exists(b + L"\\x"),
+              "nothing is deleted");
     }
 
     printf("Cancel:\n");

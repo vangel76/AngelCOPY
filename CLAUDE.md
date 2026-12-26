@@ -442,7 +442,8 @@ build.bat                                             REM -> dist\*.dll, *.exe
       is dropped. Paths differing only in case are compared by the names the
       disk stores (`SameEntry`): in a case-sensitive folder they are two.
     - A walk never enters a junction, so an item behind one is not dropped. It
-      goes in an earlier wave (`DeleteWave`), before the link is removed.
+      goes in an earlier wave (`DeleteWave`), before the link is removed. So does
+      one behind a folder that cannot be queried.
     - A selected folder's attributes are read again right before its walk. They
       date from before the first item, and a folder that has since become a
       junction would be emptied through the link.
