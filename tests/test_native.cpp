@@ -1273,22 +1273,16 @@ static void TestManyJobs() {
 static void TestJobOrder() {
     printf("Items that depend on each other keep their order:\n");
     std::wstring b = g_root + L"\\order";
-    // [x\n (into x: "n - Copy"), y\n (into x: over x\n)]: the copy of the old
-    // content must be complete before the new content arrives.
-    bool ok = true;
-    for (int round = 0; round < 5; ++round) {
-        RmTree(b);
-        MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\x\\n", b + L"\\y\\n"});
-        for (int i = 0; i < 60; ++i) {
-            WriteFileText(b + L"\\x\\n\\" + std::to_wstring(i), "old", -5);
-            WriteFileText(b + L"\\y\\n\\" + std::to_wstring(i), "newer", 0);
-        }
-        Counts c;
-        ok &= RunPlan(Operation::Copy, b + L"\\x", {b + L"\\x\\n", b + L"\\y\\n"}, c) == 1;
-        for (int i = 0; i < 60; ++i)
-            ok &= ReadText(b + L"\\x\\n - Copy\\" + std::to_wstring(i)) == "old" &&
-                  ReadText(b + L"\\x\\n\\" + std::to_wstring(i)) == "newer";
-    }
+    // x\n becomes "n - Copy" while y\n goes over x\n. The big file would run last
+    // in a shared pool, after the small one has already replaced it.
+    RmTree(b);
+    MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\x\\n", b + L"\\y\\n"});
+    WriteFilled(b + L"\\x\\n\\f", 40ull << 20, 0x5A, -5);
+    WriteFileText(b + L"\\y\\n\\f", "newer", 0);
+    Counts c;
+    bool ok = RunPlan(Operation::Copy, b + L"\\x", {b + L"\\x\\n", b + L"\\y\\n"}, c) == 1 &&
+              SizeOf(b + L"\\x\\n - Copy\\f") == (40ull << 20) &&
+              ReadText(b + L"\\x\\n\\f") == "newer";
     check(ok, "a folder is copied before another item overwrites it");
     RmTree(b);
 }
