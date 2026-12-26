@@ -909,6 +909,7 @@ void RunTogether(Operation op, const RoboJob* jobs, size_t count, Conflict polic
         }
         FinishPart(run);
     }
+    listings.clear(); // the queued items hold what they still need
     queue.Close();
     for (auto& t : pool) t.join();
 
