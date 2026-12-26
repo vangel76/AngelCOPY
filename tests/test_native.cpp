@@ -1293,12 +1293,15 @@ static void TestSelectedInsideExcluded() {
 
     MakeDirs({b + L"\\t"});
     WriteFileText(b + L"\\t\\f.txt", "f", 0);
+    MakeDirs({b + L"\\t\\Saved"});
+    WriteFileText(b + L"\\t\\Saved\\cache.bin", "cache", 0);
     Shell(L"mklink /J \"" + b + L"\\j\" \"" + b + L"\\t\"");
     Counts l;
     rc = RunPlan(Operation::Move, b + L"\\dst", {b + L"\\j"}, l);
     const DWORD a = GetFileAttributesW((b + L"\\dst\\j").c_str());
     check(rc == 1 && a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT),
           "the engine renames a junction despite exclusions");
+    check(l.files == 1, "  and counts what the scan counted");
     SetExcludedDirs({});
     Shell(L"rd \"" + b + L"\\dst\\j\"");
     RmTree(b);
