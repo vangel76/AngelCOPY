@@ -436,7 +436,16 @@ build.bat                                             REM -> dist\*.dll, *.exe
     attributes are read by eight threads (`StatTargets`). A pool per target made
     300 selected folders about three times slower than one folder holding them.
     Each folder is removed as soon as its last batch is through (`TreeState`).
-    Items listed twice or inside another selected folder are dropped up front.
+    **`PlanSelection` is the one reading of a selection**, shared by the count
+    and the delete, so the confirmation matches what gets deleted:
+    - An item listed twice, or inside a selected folder whose walk reaches it,
+      is dropped. Paths differing only in case are compared by the names the
+      disk stores (`SameEntry`): in a case-sensitive folder they are two.
+    - A walk never enters a junction, so an item behind one is not dropped. It
+      goes in an earlier wave (`DeleteWave`), before the link is removed.
+    - A selected folder's attributes are read again right before its walk. They
+      date from before the first item, and a folder that has since become a
+      junction would be emptied through the link.
     Tests: `tests\test_delete.cpp` (compile with `Delete.cpp`).
   - **How much delete parallelism buys is DISK-DEPENDENT — measure per disk.**
     An early NVMe measurement of naive (non-sharded) parallelism said "~20% at
