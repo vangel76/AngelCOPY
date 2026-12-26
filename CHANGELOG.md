@@ -4,13 +4,14 @@ All notable changes to AngelCOPY are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); this
 project aims to follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [1.7.0] — 2026-12-26
 
 ### Changed
 - **Checking what is already there is 3 to 15 times as fast.** Repeating a copy
   or mirror reads each destination folder once instead of asking for every file.
 - **Copying many selected folders is about 3 times as fast.** They share one
   pool of threads instead of starting one each.
+- **Deleting many selected files or folders is 2 to 5 times as fast.**
 
 ### Fixed
 - **A mirror no longer deletes backups of files it could not read.** An
@@ -38,6 +39,10 @@ project aims to follow [Semantic Versioning](https://semver.org/).
   the files it points at alone.
 - **Moving to another drive removes emptied read-only folders** instead of
   leaving them behind.
+- **Closing the progress window cancels the transfer.** The window used to
+  disappear while the work carried on unseen.
+- Speed, remaining time and duration no longer include the time spent waiting
+  for another transfer on the same drive.
 - A selected file that is gone by the time it is copied is reported.
 - Folders nested deeper than 512 levels are reported as an error (the previous
   limit of 900 crashed before it was reached).
