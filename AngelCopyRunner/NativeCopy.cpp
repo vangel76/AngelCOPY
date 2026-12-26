@@ -98,11 +98,11 @@ bool PolicySkips(Conflict policy, FileClass fc) {
 // re-stats were the entire copy phase. A miss (file appeared or the map was
 // discarded over the memory cap) stats for real, so carried verdicts are
 // an optimization, never the only truth.
-FileClass ClassifyOrCarried(const std::wstring& src, const std::wstring& dst,
+FileClass ClassifyOrCarried(const std::wstring& dst,
                             unsigned long long size, const FILETIME& mtime,
                             DirListing* listing = nullptr) {
     FileClass fc = FileClass::Lonely; // overwritten on a lookup hit (C4701)
-    if (AnyCarriedClasses() && LookupCarriedClass(acutil::LowerCopy(src), fc))
+    if (AnyCarriedClasses() && LookupCarriedClass(acutil::LowerCopy(dst), fc))
         return fc;
     unsigned long long dstSize = 0;
     // Carried verdicts present: misses are rare, a listing would not pay.
@@ -148,7 +148,7 @@ bool DecideSkip(Item& it, FileClass fc, Conflict policy) {
     if (AnyFileDecisions() &&
         (fc == FileClass::DiffNewer || fc == FileClass::DiffOlder)) {
         FileDecision d;
-        if (LookupFileDecision(acutil::LowerCopy(it.src), d)) {
+        if (LookupFileDecision(acutil::LowerCopy(it.dst), d)) {
             switch (d.action) {
             case FileAction::Skip:      return true;
             case FileAction::Overwrite: return false;
@@ -309,7 +309,7 @@ void WalkStream(const std::wstring& srcDir, const std::wstring& dstDir,
                     // to the ring here, a worker can't do that).
                     FileClass fc = dstFresh
                                        ? FileClass::Lonely
-                                       : ClassifyOrCarried(it.src, it.dst, size,
+                                       : ClassifyOrCarried(it.dst, size,
                                                            fd.ftLastWriteTime);
                     if (DecideSkip(it, fc, policy)) {
                         if (sink.onSkip) sink.onSkip(it.src, it.size);
@@ -762,7 +762,7 @@ void RunItem(Item& it, Conflict policy, BigFiles& bigs, std::atomic<bool>& anyEr
         // Deferred dest stat (see WalkStream): decide skip-vs-copy here so 16
         // workers share the stat cost instead of the walk thread alone.
         // Carried scan verdicts skip the stat entirely.
-        FileClass fc = ClassifyOrCarried(it.src, it.dst, it.size, it.mtime,
+        FileClass fc = ClassifyOrCarried(it.dst, it.size, it.mtime,
                                          it.listing.get());
         if (DecideSkip(it, fc, policy)) {
             if (sink.onSkip) sink.onSkip(it.src, it.size);

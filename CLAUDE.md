@@ -167,11 +167,14 @@ build.bat                                             REM -> dist\*.dll, *.exe
       root still there). Any other error means "unknown", never "missing".
     - **Type clashes** (file here, folder there) block the copy, and deleting
       them first would break "copy first". They are renamed to
-      `<name>.angelcopy-old-N`, purged after a clean copy, renamed back otherwise.
+      `<name>.angelcopy-old-N`, purged after a clean copy once something has
+      taken their place, renamed back otherwise. A source-side link never yields
+      an extra: nothing would take the entry's place.
     - **Every reported error fails the run** (`RunNativeJobs` wraps the sink), so
       a new error path cannot forget to block the purge.
     - `CheckJobs` refuses plans before anything is touched: destination inside
-      the source, a mirror source inside a purged folder, two mirror sources with
+      the source, a copy upwards that would land on its own source files, a
+      mirror source inside a purged folder, two mirror sources with
       one destination. It compares resolved paths, not file IDs: a cloned backup
       disk has the same volume serial and IDs as its original.
     - **Unreal preset (directory exclusions):** a `.uproject` in a whole-tree
@@ -311,7 +314,9 @@ build.bat                                             REM -> dist\*.dll, *.exe
   execute phase.
 - **The scan's verdicts are CARRIED to the engine** (`SetCarriedClasses` /
   `ClassifyOrCarried`, Sep 2026): GUI native runs collect per-file classes
-  during the scan (`SetCollectClasses`, lowercased src → FileClass) and the
+  during the scan (`SetCollectClasses`, `LowerCopy(dst)` → FileClass; by
+  DESTINATION, because one source can go to two places in one run; the same
+  goes for `FileDecision`s) and the
   copy pool looks them up instead of re-statting every destination — the
   second stat round WAS the copy phase on a skip-heavy mirror over a slow
   target ("warm-cached re-classification is free" only holds locally). Rules:

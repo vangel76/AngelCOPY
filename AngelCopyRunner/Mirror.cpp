@@ -98,24 +98,29 @@ int RunMirror(const std::vector<RoboJob>& jobs,
             aside.push_back(std::move(a));
     }
 
-    // Fails where the copy has already put the new entry in place.
-    auto putBack = [&] {
-        for (const Aside& a : aside)
-            if (!MoveFileExW(Ext(a.moved).c_str(), Ext(a.original).c_str(), 0) &&
-                steps.onKept)
-                steps.onKept(a.moved);
+    auto putBack = [&](const Aside& a) { // fails where the new entry is in place
+        if (!MoveFileExW(Ext(a.moved).c_str(), Ext(a.original).c_str(), 0) &&
+            steps.onKept)
+            steps.onKept(a.moved);
     };
+    auto putAllBack = [&] { for (const Aside& a : aside) putBack(a); };
 
     const int rc = steps.copy();
-    if (rc >= 8 || cancelled()) { putBack(); return rc; }
+    if (rc >= 8 || cancelled()) { putAllBack(); return rc; }
 
     std::vector<std::wstring> purge;
     check([&](const std::wstring& p) { return StillAbsent(jobs, p); });
     for (size_t i = 0; i < extras.size(); ++i)
         if (flag[i]) purge.push_back(extras[i]);
-    if (cancelled()) { putBack(); return rc; }
-    for (const Aside& a : aside) purge.push_back(a.moved);
-    return (std::max)(rc, steps.purge(purge));
+    if (cancelled()) { putAllBack(); return rc; }
+    for (const Aside& a : aside)
+        if (Attributes(a.original) != INVALID_FILE_ATTRIBUTES) purge.push_back(a.moved);
+        else putBack(a); // nothing took its place
+    const int rd = steps.purge(purge);
+    for (const Aside& a : aside) // cancelled or failed on the way
+        if (steps.onKept && Attributes(a.moved) != INVALID_FILE_ATTRIBUTES)
+            steps.onKept(a.moved);
+    return (std::max)(rc, rd);
 }
 
 } // namespace angelcopy
