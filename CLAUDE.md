@@ -536,6 +536,11 @@ build.bat                                             REM -> dist\*.dll, *.exe
 - **A selected junction/symlink is a source root like any other for a copy, but
   not for a move.** The files belong to the link's target: a move that cannot
   rename the link copies them and removes the link only.
+- **A move plan drops what a moved folder takes along anyway**
+  (`DropItemsInMovedFolders`). An item the folder's walk does not reach (behind
+  a link, inside a skipped cache folder) or that is reached through a selected
+  link keeps its own job and runs first (`RoboJob::runsFirst`). Exclusions
+  therefore change the plan: `main` plans again after the Unreal prompt.
 - **Every command-line argument to the runner is quoted with `QuoteArg`**
   (Common.cpp), which doubles a trailing run of backslashes. A drive-root target
   ("D:\") otherwise becomes `"D:\"`, whose `\"` is an escaped quote that merges

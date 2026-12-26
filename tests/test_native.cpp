@@ -1236,6 +1236,98 @@ static void TestNestedThroughLink() {
     RmTree(b);
 }
 
+static void TestSelectedLinkWithContents() {
+    printf("A junction selected together with what is behind it:\n");
+    std::wstring b = g_root + L"\\linkplus";
+    const std::wstring a = b + L"\\a", j = a + L"\\j";
+    for (int order = 0; order < 4; ++order) {
+        RmTree(b);
+        MakeDirs({b, a, b + L"\\t", b + L"\\t\\sub", b + L"\\dst"});
+        WriteFileText(b + L"\\t\\f.txt", "f", 0);
+        WriteFileText(b + L"\\t\\sub\\s.txt", "s", 0);
+        Shell(L"mklink /J \"" + j + L"\" \"" + b + L"\\t\"");
+        std::vector<std::wstring> sel = {j, j + L"\\f.txt", j + L"\\sub"};
+        if (order & 1) sel = {j + L"\\sub", j + L"\\f.txt", j};
+        if (order & 2) sel.push_back(a); // the folder holding the link, too
+        Counts c;
+        int rc = RunPlan(Operation::Move, b + L"\\dst", sel, c);
+        check(rc == 1 && c.errors == 0 && ReadText(b + L"\\dst\\f.txt") == "f" &&
+                  ReadText(b + L"\\dst\\sub\\s.txt") == "s",
+              order == 0   ? "everything arrives, link first"
+              : order == 1 ? "  link last"
+              : order == 2 ? "  link first, with its parent"
+                           : "  link last, with its parent");
+        Shell(L"rd \"" + b + L"\\dst\\j\"");
+        Shell(L"rd \"" + b + L"\\dst\\a\\j\"");
+        Shell(L"rd \"" + j + L"\"");
+    }
+    RmTree(b);
+}
+
+static void TestSelectedInsideExcluded() {
+    printf("Items selected inside a skipped cache folder:\n");
+    std::wstring b = g_root + L"\\excluded";
+    const std::wstring p = b + L"\\proj";
+    RmTree(b);
+    MakeDirs({b, p, p + L"\\Saved", p + L"\\Saved\\sub", p + L"\\Content", b + L"\\dst"});
+    WriteFileText(p + L"\\Saved\\shot.png", "shot", 0);
+    WriteFileText(p + L"\\Saved\\sub\\deep.txt", "deep", 0);
+    WriteFileText(p + L"\\Saved\\log.txt", "log", 0);
+    WriteFileText(p + L"\\Content\\x.txt", "x", 0);
+    const std::vector<std::wstring> sel = {p, p + L"\\Saved\\shot.png",
+                                           p + L"\\Saved\\sub",
+                                           p + L"\\Content\\x.txt"};
+    check(PlanJobs(Operation::Move, b + L"\\dst", sel).size() == 1,
+          "without exclusions the folder takes them along");
+    SetExcludedDirs({L"Saved"});
+    Counts c;
+    int rc = RunPlan(Operation::Move, b + L"\\dst", sel, c);
+    check(rc == 1 && c.errors == 0 && ReadText(b + L"\\dst\\shot.png") == "shot" &&
+              ReadText(b + L"\\dst\\sub\\deep.txt") == "deep",
+          "with them they are moved on their own");
+    check(Exists(b + L"\\dst\\proj\\Content\\x.txt") && !Exists(b + L"\\dst\\x.txt") &&
+              Exists(p + L"\\Saved\\log.txt"),
+          "  the rest of the skipped folder stays");
+    check(PlanJobs(Operation::Move, b + L"\\dst", {p, p + L"\\Saved"}).size() == 2,
+          "  also the skipped folder itself");
+
+    MakeDirs({b + L"\\t"});
+    WriteFileText(b + L"\\t\\f.txt", "f", 0);
+    Shell(L"mklink /J \"" + b + L"\\j\" \"" + b + L"\\t\"");
+    Counts l;
+    rc = RunPlan(Operation::Move, b + L"\\dst", {b + L"\\j"}, l);
+    const DWORD a = GetFileAttributesW((b + L"\\dst\\j").c_str());
+    check(rc == 1 && a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT),
+          "the engine renames a junction despite exclusions");
+    SetExcludedDirs({});
+    Shell(L"rd \"" + b + L"\\dst\\j\"");
+    RmTree(b);
+}
+
+// Two links named "A" and "a" in one case-sensitive folder lead elsewhere.
+static void TestTwinParentLinks() {
+    printf("Two links whose names differ only in case:\n");
+    std::wstring b = g_root + L"\\twins";
+    const std::wstring P = b + L"\\P";
+    RmTree(b);
+    MakeDirs({b, P, b + L"\\other", b + L"\\other\\first", b + L"\\x", b + L"\\x\\n",
+              b + L"\\x\\n\\sub", b + L"\\x\\n\\sub\\deep"});
+    Shell(L"fsutil file setCaseSensitiveInfo \"" + P + L"\" enable");
+    Shell(L"mklink /J \"" + P + L"\\A\" \"" + b + L"\\other\"");
+    Shell(L"mklink /J \"" + P + L"\\a\" \"" + b + L"\\x\\n\"");
+    if (!Exists(P + L"\\A\\first") || !Exists(P + L"\\a\\sub")) {
+        printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+    } else {
+        auto jobs = PlanJobs(Operation::Copy, b + L"\\x\\n\\sub\\deep",
+                             {P + L"\\A\\first", P + L"\\a\\sub"}, L"Copy");
+        check(CheckJobs(jobs, false).problem == PlanProblem::TargetInsideSource,
+              "the second one is resolved on its own");
+    }
+    Shell(L"rd \"" + P + L"\\A\"");
+    Shell(L"rd \"" + P + L"\\a\"");
+    RmTree(b);
+}
+
 static void TestUnknownSourceRoot() {
     printf("Move of a folder whose attributes cannot be read:\n");
     std::wstring b = g_root + L"\\unknownroot", p = b + L"\\p", j = p + L"\\j";
@@ -1334,6 +1426,9 @@ int wmain() {
     TestPathHelpers();
     TestNestedSelection();
     TestNestedThroughLink();
+    TestSelectedLinkWithContents();
+    TestSelectedInsideExcluded();
+    TestTwinParentLinks();
     TestUnknownSourceRoot();
     TestCaseSensitiveFolder();
     TestCheckJobs();

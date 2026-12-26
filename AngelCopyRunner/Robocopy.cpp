@@ -123,24 +123,32 @@ bool IsLink(const std::wstring& path) {
 
 // Search results can offer a folder together with something inside it. A move
 // takes the inner item along with its folder, so its own job would only find
-// its source gone. Unless a link lies between the two: the folder's move never
-// enters it, so that item keeps its job and goes first.
+// its source gone. Two exceptions keep the job and run it first: the folder's
+// move does not reach the item (a link or an excluded folder lies between), or
+// the item is reached through a selected link, which must not move away first.
 void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
-    std::unordered_set<std::wstring> moved;
+    std::unordered_set<std::wstring> moved, links;
     for (const RoboJob& j : jobs)
-        if (j.files.empty() && !IsLink(j.srcDir)) moved.insert(j.srcDir);
-    enum class Reach { Outside, ByWalk, ViaLink };
+        if (j.files.empty()) (IsLink(j.srcDir) ? links : moved).insert(j.srcDir);
+    enum class Reach { Outside, TakenAlong, First };
+    // Is a move never going to walk into `p`?
+    auto closed = [](const std::wstring& p) {
+        return IsLink(p) || IsExcludedDir(BaseName(p));
+    };
     auto reach = [&](std::wstring p) { // does a moved folder's walk get into p?
         std::vector<std::wstring> between;
+        bool throughLink = false;
         for (;;) {
             if (moved.count(p)) {
                 for (const auto& d : between)
-                    if (IsLink(d)) return Reach::ViaLink;
-                return Reach::ByWalk;
+                    if (closed(d)) return Reach::First;
+                return Reach::TakenAlong;
             }
+            if (links.count(p)) throughLink = true;
             between.push_back(p);
             const std::wstring up = ParentDir(p);
-            if (up.size() >= p.size()) return Reach::Outside;
+            if (up.size() >= p.size())
+                return throughLink ? Reach::First : Reach::Outside;
             p = up;
         }
     };
@@ -150,23 +158,25 @@ void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
         if (j.files.empty()) {
             const std::wstring up = ParentDir(j.srcDir);
             if (up.size() < j.srcDir.size()) r = reach(up);
-            if (r == Reach::ByWalk && IsLink(j.srcDir)) r = Reach::ViaLink;
+            if (r == Reach::TakenAlong && closed(j.srcDir)) r = Reach::First;
         } else {
             r = reach(j.srcDir);
-            if (r == Reach::ByWalk) { // the walk skips linked files, too
-                std::vector<std::wstring> links;
+            if (r == Reach::TakenAlong) { // the walk skips linked files, too
+                std::vector<std::wstring> linked;
                 for (const auto& f : j.files)
-                    if (IsLink(JoinPath(j.srcDir, f))) links.push_back(f);
-                if (!links.empty()) { j.files = std::move(links); r = Reach::ViaLink; }
+                    if (IsLink(JoinPath(j.srcDir, f))) linked.push_back(f);
+                if (!linked.empty()) { j.files = std::move(linked); r = Reach::First; }
             }
         }
-        if (r == Reach::ByWalk) continue;
-        j.viaLink = r == Reach::ViaLink;
-        (j.viaLink ? first : rest).push_back(std::move(j));
+        if (r == Reach::TakenAlong) continue;
+        j.runsFirst = r == Reach::First;
+        (j.runsFirst ? first : rest).push_back(std::move(j));
     }
-    // Deeper paths first: a link behind a link goes before it.
-    std::stable_sort(first.begin(), first.end(), [](const RoboJob& a, const RoboJob& b) {
-        return a.srcDir.size() > b.srcDir.size();
+    // Deeper paths first: what lies behind a link goes before the link. Loose
+    // files are one level below their folder, so they precede its own job.
+    auto depth = [](const RoboJob& j) { return j.srcDir.size() + (j.files.empty() ? 0 : 1); };
+    std::stable_sort(first.begin(), first.end(), [&](const RoboJob& a, const RoboJob& b) {
+        return depth(a) > depth(b);
     });
     for (RoboJob& j : rest) first.push_back(std::move(j));
     jobs = std::move(first);
@@ -297,7 +307,9 @@ private:
         return LowerCopy(StripTrailingSep(p));
     }
     std::wstring ParentKey(const std::wstring& dir) {
-        const std::wstring k = Key(dir);
+        // Cached by the exact spelling: in a case-sensitive folder "A" and "a"
+        // are two folders, and two links can lead to different places.
+        const std::wstring k = StripTrailingSep(dir);
         auto it = cache_.find(k);
         if (it != cache_.end()) return it->second;
         std::wstring v = FinalPath(dir);
