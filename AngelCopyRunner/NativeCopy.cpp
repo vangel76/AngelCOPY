@@ -717,6 +717,9 @@ bool TryRenameTree(const RoboJob& job, const CopySink& sink) {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
                 std::wstring p = dir + L"\\" + fd.cFileName;
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    // The scan left these out of the totals (only a renamed
+                    // link gets here while folders are excluded).
+                    if (IsExcludedDir(fd.cFileName)) continue;
                     Walk(p, depth + 1);
                 } else {
                     unsigned long long size =
