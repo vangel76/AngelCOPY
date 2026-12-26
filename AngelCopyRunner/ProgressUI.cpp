@@ -525,9 +525,12 @@ void UpdateUi(UiState* ui) {
     EnterCriticalSection(&sh->cs);
     bool waiting = sh->waiting;
     LeaveCriticalSection(&sh->cs);
+    // Once cancelled, "Cancelling…" stays the heading until the worker is done.
+    const bool wasCancelled = InterlockedCompareExchange(&sh->cancel, 0, 0) != 0;
     if (waiting && !ui->done) {
         if (!ui->forceShown) {
-            SetWindowTextW(ui->lblTitle, loc::T(loc::S::HeadWaiting));
+            if (!wasCancelled)
+                SetWindowTextW(ui->lblTitle, loc::T(loc::S::HeadWaiting));
             SetWindowTextW(ui->lblName, L"");
             SetWindowTextW(ui->lblEta, L"");
             SetWindowTextW(ui->lblRemaining, L"");
@@ -636,7 +639,6 @@ void UpdateUi(UiState* ui) {
     // the IO counters land a hair under the scanned total. A CANCELLED run is
     // the exception: forcing 100% there made the final statistics claim a
     // complete transfer that never happened — it keeps its honest percentage.
-    bool wasCancelled = InterlockedCompareExchange(&sh->cancel, 0, 0) != 0;
     int pct = total ? (int)((done * 100) / total) : 100;
     if (ui->done && !wasCancelled) pct = 100;
     ui->pct = pct;
@@ -715,10 +717,11 @@ void UpdateUi(UiState* ui) {
     if (phaseDel) {
         // Mirror delete phase: the copy volume is through (band sits at 100%);
         // deleting is metadata work with no meaningful byte rate or ETA.
-        SetWindowTextW(ui->lblTitle, loc::T(loc::S::HeadDeleting));
+        if (!wasCancelled)
+            SetWindowTextW(ui->lblTitle, loc::T(loc::S::HeadDeleting));
         SetWindowTextW(ui->lblEta, L"");
         SetWindowTextW(ui->lblRemaining, L"");
-    } else if (!wasCancelled) { // else keep "Cancelling…" until it has stopped
+    } else if (!wasCancelled) {
         wchar_t head[64];
         StringCchPrintfW(head, 64, loc::T(loc::S::HeadPercent), pct);
         SetWindowTextW(ui->lblTitle, head);
@@ -1121,7 +1124,10 @@ int RunUI(const std::wstring& caption, const std::wstring& heading,
             EnterCriticalSection(&s.cs);
             s.waiting = false;
             LeaveCriticalSection(&s.cs);
-            if (!ok) return -1; // cancelled while queued: nothing touched
+            if (!ok) { // cancelled while queued: nothing touched
+                s.workTick = GetTickCount64(); // no transfer, so no duration
+                return -1;
+            }
         }
         s.workTick = GetTickCount64();
         return inner(s);
