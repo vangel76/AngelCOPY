@@ -1158,6 +1158,141 @@ static void TestPathHelpers() {
           "characters NTFS keeps apart stay apart");
 }
 
+// ---- folder listings and the shared pool ------------------------------------
+
+static void TestDirListing() {
+    printf("Folder listing gives the same verdicts as single queries:\n");
+    std::wstring b = g_root + L"\\listing";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst", b + L"\\dst\\src"});
+    const std::wstring S = b + L"\\src\\", D = b + L"\\dst\\src\\";
+    const char* text[] = {"a", "bb", "ccc"};
+    std::vector<std::wstring> names;
+    for (int i = 0; i < 300; ++i) {
+        const std::wstring n = L"\x00C4 file " + std::to_wstring(i) + L".TXT";
+        names.push_back(n);
+        WriteFileText(S + n, text[i % 3], -(i % 5) * 3);
+        // Missing, identical, differing in size, older, newer; other case.
+        if (i % 4)
+            WriteFileText(D + (i % 2 ? n : L"\x00E4 FILE " + std::to_wstring(i) + L".txt"),
+                          text[(i / 4) % 3], -((i / 7) % 5) * 3);
+    }
+    WriteFileText(S + L"folder-there", "x", 0);
+    MakeDirs({D + L"folder-there"});
+    WriteFileText(S + L"a very long name.dat", "x", 0);
+    WriteFileText(D + L"a very long name.dat", "x", 0);
+    names.push_back(L"folder-there");
+    names.push_back(L"a very long name.dat");
+    names.push_back(L"AVERYL~1.DAT"); // short name: never in a listing
+    DirListing listing(b + L"\\dst\\src", names.size()), tooFew(b + L"\\dst\\src", 1),
+        gone(b + L"\\nothing", 500);
+    int differ = 0, hits = 0;
+    int seen[4]{};
+    for (const auto& n : names) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!GetFileAttributesExW((S + n).c_str(), GetFileExInfoStandard, &fa)) continue;
+        unsigned long long a = 0, c = 0, d = 0, e = 0;
+        DirListing::Entry entry;
+        hits += listing.Find(D + n, entry);
+        const FileClass want = ClassifyFile(D + n, fa.nFileSizeLow, fa.ftLastWriteTime, a);
+        ++seen[(int)want];
+        differ += ClassifyFile(&listing, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, c) != want ||
+                  a != c;
+        differ += ClassifyFile(&tooFew, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, d) != want;
+        differ += ClassifyFile(&gone, D + n, fa.nFileSizeLow, fa.ftLastWriteTime, e) != want;
+    }
+    check(differ == 0, "all four classes, umlauts, a folder, a short name");
+    check(seen[0] > 20 && seen[1] > 5 && seen[2] > 20 && seen[3] > 20 && hits >= 226,
+          "  every class occurs and the listing was used");
+    // Files that appear after the listing was read must still be found.
+    WriteFileText(D + names[0], text[0], 0);
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    GetFileAttributesExW((S + names[0]).c_str(), GetFileExInfoStandard, &fa);
+    unsigned long long ds = 0;
+    check(ClassifyFile(&listing, D + names[0], fa.nFileSizeLow, fa.ftLastWriteTime, ds) !=
+              FileClass::Lonely,
+          "a file missing from the listing is asked for by name");
+    RmTree(b);
+}
+
+static void TestManyJobs() {
+    printf("Many selected items in one run:\n");
+    std::wstring b = g_root + L"\\jobs";
+    RmTree(b);
+    MakeDirs({b, b + L"\\src", b + L"\\dst", b + L"\\dst\\d5"});
+    std::vector<std::wstring> sel;
+    for (int i = 0; i < 30; ++i) {
+        const std::wstring d = b + L"\\src\\d" + std::to_wstring(i);
+        MakeDirs({d, d + L"\\sub", d + L"\\empty"});
+        for (int f = 0; f < 5; ++f)
+            WriteFileText(d + L"\\sub\\" + std::to_wstring(f), "12345", 0);
+        sel.push_back(d);
+    }
+    for (int i = 0; i < 300; ++i) {
+        sel.push_back(b + L"\\src\\f" + std::to_wstring(i));
+        WriteFileText(sel.back(), "123", 0);
+    }
+    WriteFilled(b + L"\\src\\big", 40ull << 20, 0x5A, 0);
+    sel.push_back(b + L"\\src\\big");
+    {
+        auto jobs = PlanJobs(Operation::Copy, b + L"\\dst", sel);
+        ScanResult s = ScanJobs(jobs);
+        Counts c;
+        int rc = RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, c.Sink());
+        check(rc == 1 && c.errors == 0 && s.lonelyFiles == 451 && c.files == 451 &&
+                  s.lonelyBytes == c.bytes,
+              "copy: scan and engine agree on files and bytes");
+        check(SizeOf(b + L"\\dst\\big") == (40ull << 20) && IsDir(b + L"\\dst\\d29\\empty"),
+              "  big file and empty folders included");
+        Counts again;
+        rc = RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, again.Sink());
+        check(rc == 0 && again.skips == 451, "copying again skips everything");
+    }
+    {
+        // Existing targets, so nothing is a plain rename; one file can't go.
+        for (int i = 0; i < 30; ++i)
+            for (int f = 0; f < 5; ++f)
+                WriteFileText(b + L"\\dst\\d" + std::to_wstring(i) + L"\\sub\\" +
+                                  std::to_wstring(f), "old", -5);
+        HANDLE h = CreateFileW((b + L"\\src\\d7\\sub\\2").c_str(), GENERIC_READ, 0, nullptr,
+                               OPEN_EXISTING, 0, nullptr);
+        std::vector<std::wstring> folders(sel.begin(), sel.begin() + 30);
+        Counts c;
+        int rc = RunPlan(Operation::Move, b + L"\\dst", folders, c);
+        CloseHandle(h);
+        int left = 0;
+        for (const auto& d : folders) left += Exists(d);
+        check(rc == 8 && c.errors == 1 && c.files == 149, "move: one locked file, one error");
+        check(left == 1 && Exists(b + L"\\src\\d7\\sub\\2") &&
+                  !Exists(b + L"\\src\\d7\\empty"),
+              "  only that file's folder stays behind");
+    }
+    RmTree(b);
+}
+
+static void TestJobOrder() {
+    printf("Items that depend on each other keep their order:\n");
+    std::wstring b = g_root + L"\\order";
+    // [x\n (into x: "n - Copy"), y\n (into x: over x\n)]: the copy of the old
+    // content must be complete before the new content arrives.
+    bool ok = true;
+    for (int round = 0; round < 5; ++round) {
+        RmTree(b);
+        MakeDirs({b, b + L"\\x", b + L"\\y", b + L"\\x\\n", b + L"\\y\\n"});
+        for (int i = 0; i < 60; ++i) {
+            WriteFileText(b + L"\\x\\n\\" + std::to_wstring(i), "old", -5);
+            WriteFileText(b + L"\\y\\n\\" + std::to_wstring(i), "newer", 0);
+        }
+        Counts c;
+        ok &= RunPlan(Operation::Copy, b + L"\\x", {b + L"\\x\\n", b + L"\\y\\n"}, c) == 1;
+        for (int i = 0; i < 60; ++i)
+            ok &= ReadText(b + L"\\x\\n - Copy\\" + std::to_wstring(i)) == "old" &&
+                  ReadText(b + L"\\x\\n\\" + std::to_wstring(i)) == "newer";
+    }
+    check(ok, "a folder is copied before another item overwrites it");
+    RmTree(b);
+}
+
 int wmain() {
     wchar_t tmp[MAX_PATH];
     GetTempPathW(MAX_PATH, tmp);
@@ -1192,6 +1327,9 @@ int wmain() {
     TestStreams();
     TestLinkRoot();
     TestReadonlyDirs();
+    TestDirListing();
+    TestManyJobs();
+    TestJobOrder();
 
     RmTree(g_root);
     printf(g_fail ? "\n%d FAILED\n" : "\nALL PASS\n", g_fail);

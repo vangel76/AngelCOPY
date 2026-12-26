@@ -1,6 +1,7 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -153,6 +154,43 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs,
 // destination file is absent) so the caller can compute overwrite growth.
 FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
                        const FILETIME& srcTime, unsigned long long& dstSize);
+
+// One folder read once instead of one query per file: over a network a listing
+// brings hundreds of entries per round-trip. Shared by all workers that handle
+// files of the folder; the first one that needs it reads it.
+//
+// A listing only ever answers for entries it contains. A miss proves nothing
+// (short names, an unreadable or oversized folder, a file created since) and
+// the caller asks the file system as before.
+class DirListing {
+public:
+    struct Entry {
+        DWORD attr = 0;
+        unsigned long long size = 0;
+        FILETIME mtime{};
+    };
+    // `wanted` = how many files will be looked up. Reading a folder of 200000
+    // files to look up ten is a loss, so the listing gives up when it finds far
+    // more entries than that; for fewer than kMinWanted it is not even tried.
+    DirListing(std::wstring dir, size_t wanted)
+        : dir_(std::move(dir)), wanted_(wanted) {}
+    // Only a file's entry in ordinary form is returned: links go the slow way.
+    bool Find(const std::wstring& path, Entry& e);
+
+    static constexpr size_t kMinWanted = 4;
+
+private:
+    void Read();
+    std::wstring dir_;
+    size_t wanted_;
+    std::once_flag once_;
+    std::unordered_map<std::wstring, Entry> entries_; // keyed by folded name
+};
+
+// ClassifyFile, answered from the destination folder's listing if possible.
+FileClass ClassifyFile(DirListing* listing, const std::wstring& dst,
+                       unsigned long long srcSize, const FILETIME& srcTime,
+                       unsigned long long& dstSize);
 
 // THE policy predicate: does `policy` copy a file of class `fc`? The native
 // engine's per-file decision AND every aggregate (ExpectedFor, SkippedFor,
