@@ -118,6 +118,10 @@ struct Shared {
     // `forceStart` = the user pressed that button: run in parallel this once.
     bool    waiting = false;
     LONG    forceStart = 0;
+    // When the transfer itself began, i.e. after any wait in the queue. The UI
+    // measures from here: counting the wait made the average speed far too low
+    // and the remaining time far too long.
+    std::atomic<ULONGLONG> workTick{0};
     bool    finished = false;
     int     exitCode = 0;
 
@@ -284,6 +288,7 @@ struct UiState {
     // (tick, doneBytes) history for the sliding-window rate.
     std::deque<std::pair<ULONGLONG, unsigned long long>> hist;
     bool done;
+    bool closeWhenDone = false; // the X was pressed while the engine was running
     SkipInfo skipped;
     Conflict policy;
 
@@ -540,6 +545,11 @@ void UpdateUi(UiState* ui) {
         ShowWindow(ui->chkKeep, SW_SHOW);
         ui->forceShown = false;
     }
+    const ULONGLONG workTick = sh->workTick.load();
+    if (workTick && workTick != ui->startTick) {
+        ui->startTick = ui->lastSampleTick = workTick;
+        ui->hist.clear();
+    }
 
     unsigned long long realDone = DoneBytes(*sh);
     // Totals are set once before the worker starts; counters are atomics.
@@ -708,7 +718,7 @@ void UpdateUi(UiState* ui) {
         SetWindowTextW(ui->lblTitle, loc::T(loc::S::HeadDeleting));
         SetWindowTextW(ui->lblEta, L"");
         SetWindowTextW(ui->lblRemaining, L"");
-    } else {
+    } else if (!wasCancelled) { // else keep "Cancelling…" until it has stopped
         wchar_t head[64];
         StringCchPrintfW(head, 64, loc::T(loc::S::HeadPercent), pct);
         SetWindowTextW(ui->lblTitle, head);
@@ -808,6 +818,13 @@ void ShowReport(HWND hwnd, UiState* ui, bool failed) {
                  SWP_NOZORDER | SWP_NOSIZE);
 }
 
+// The engine's cancelled() callback picks it up.
+void RequestCancel(UiState* ui) {
+    InterlockedExchange(&ui->sh->cancel, 1);
+    EnableWindow(ui->btnCancel, FALSE);
+    SetWindowTextW(ui->lblTitle, loc::T(loc::S::TitleCancelling));
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     UiState* ui = (UiState*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
@@ -851,10 +868,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (ui && LOWORD(wp) == IDCANCEL) {
             if (ui->done) { DestroyWindow(hwnd); return 0; }
-            // Request cancel: the engine's cancelled() callback picks it up.
-            InterlockedExchange(&ui->sh->cancel, 1);
-            EnableWindow(ui->btnCancel, FALSE);
-            SetWindowTextW(ui->lblTitle, loc::T(loc::S::TitleCancelling));
+            RequestCancel(ui);
         }
         return 0;
 
@@ -868,7 +882,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             bool hasErrors = !ui->sh->errors.empty();
             LeaveCriticalSection(&ui->sh->cs);
 
-            if (cancelled) {
+            if (cancelled && ui->closeWhenDone && !hasErrors) {
+                DestroyWindow(hwnd); // they already closed it once
+            } else if (cancelled) {
                 SetWindowTextW(ui->lblTitle, loc::T(loc::S::TitleCancelled));
                 SetWindowTextW(ui->btnCancel, loc::T(loc::S::BtnClose));
                 EnableWindow(ui->btnCancel, TRUE);
@@ -917,6 +933,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CLOSE:
+        // The X means Cancel while the engine runs, as in the "Preparing"
+        // window. Destroying the window right away left the transfer running
+        // with nothing on screen to watch or stop it.
+        if (ui && !ui->done) {
+            ui->closeWhenDone = true;
+            RequestCancel(ui);
+            return 0;
+        }
         DestroyWindow(hwnd);
         return 0;
 
@@ -1099,6 +1123,7 @@ int RunUI(const std::wstring& caption, const std::wstring& heading,
             LeaveCriticalSection(&s.cs);
             if (!ok) return -1; // cancelled while queued: nothing touched
         }
+        s.workTick = GetTickCount64();
         return inner(s);
     };
 

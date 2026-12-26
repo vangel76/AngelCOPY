@@ -547,6 +547,13 @@ build.bat                                             REM -> dist\*.dll, *.exe
 - **Speed and ETA use different figures on purpose.** Speed = sliding window
   (what is happening now). ETA = overall average (`done / elapsed`), because the
   window makes the estimate jump on every burst. Don't "unify" them.
+- **The X means Cancel while the engine runs** (same as the "Preparing"
+  window). The window stays until the engine has stopped, then closes by itself,
+  unless there are errors to show. Destroying it right away left the transfer
+  running invisibly.
+- **The clock starts after the queue wait** (`Shared::workTick`, set by the
+  gated worker once it holds the volumes). Speed, ETA and duration all measure
+  from there.
 - **`ProgressUI` layout is in CLIENT coordinates**, window size comes from
   `AdjustWindowRectEx`. Mixing the two silently hid the Close button behind the
   report box (caption + borders are ~39px).
