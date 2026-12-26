@@ -21,6 +21,7 @@
 
 #include "Robocopy.h"
 #include "NativeCopy.h"
+#include "Mirror.h"
 #include "ProgressUI.h"
 #include "ConflictUI.h"
 #include "CompareUI.h"
@@ -130,7 +131,7 @@ bool DecideEachImage(Operation op, const std::vector<RoboJob>& jobs,
         unsigned long long restCount = 0;
         std::vector<std::wstring> rest;
         for (const ConflictItem& c : scan.conflictItems) {
-            if (decisions.count(acutil::LowerCopy(c.src))) continue;
+            if (decisions.count(c.dst)) continue;
             ++restCount;
             if (rest.size() < 500) rest.push_back(c.dst);
         }
@@ -175,6 +176,26 @@ bool CollectOrFail(int argc, wchar_t** argv, int first,
 // headless runs cannot prompt, so they must not destroy without this.
 bool ConsoleDeleteOptIn() {
     return GetEnvironmentVariableW(L"ANGELCOPY_CONFIRM_DELETE", nullptr, 0) != 0;
+}
+
+// Refuse a plan that would destroy data or never end (see CheckJobs).
+bool PlanOk(const std::vector<RoboJob>& jobs, bool mirror, bool consoleMode) {
+    const PlanIssue issue = CheckJobs(jobs, mirror);
+    loc::S id;
+    switch (issue.problem) {
+    case PlanProblem::TargetInsideSource: id = loc::S::PlanTargetInSource; break;
+    case PlanProblem::TargetOverSource:   id = loc::S::PlanTargetOverSource; break;
+    case PlanProblem::SourceInsideTarget: id = loc::S::PlanSourceInTarget; break;
+    case PlanProblem::SameTarget:         id = loc::S::PlanSameTarget; break;
+    default: return true;
+    }
+    const std::wstring text = std::wstring(loc::T(id)) + L"\n\n" + issue.path;
+    if (consoleMode)
+        fwprintf(stderr, L"[AngelCOPY] %s\n", text.c_str());
+    else
+        MessageBoxW(nullptr, text.c_str(), L"AngelCOPY",
+                    MB_OK | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND);
+    return false;
 }
 
 } // namespace
@@ -260,9 +281,28 @@ int wmain(int argc, wchar_t** argv) {
     std::vector<std::wstring> sources;
     if (!CollectOrFail(argc, argv, base + 2, sources)) return 3;
 
-    std::vector<RoboJob> jobs =
-        PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
-
+    auto plan = [&] {
+        std::vector<RoboJob> planned =
+            PlanJobs(op, dest, sources, loc::T(loc::S::CopyWord));
+        // A mirror keeps the source's names, so it refuses equal ones instead.
+        if (!sync) KeepSameNamesApart(planned);
+        return planned;
+    };
+    std::vector<RoboJob> jobs = plan();
+    // Nothing moves before the plan is accepted. Selected links are judged
+    // later: renaming one is safe wherever it goes, even into the folder it
+    // points at, which PlanOk would refuse for copying its contents.
+    auto isLink = [op](const RoboJob& j) {
+        if (op != Operation::Move || !j.files.empty()) return false;
+        const DWORD a = GetFileAttributesW(acutil::ExtLongPath(j.srcDir).c_str());
+        return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+    {
+        std::vector<RoboJob> others;
+        for (const RoboJob& j : jobs)
+            if (!isLink(j)) others.push_back(j);
+        if (!PlanOk(others, sync, consoleMode)) return 3; // nothing touched
+    }
     // GUI runs collect the scan's per-file verdicts, so the copy phase
     // consumes them (SetCarriedClasses below) rather than paying a SECOND
     // round of destination stats. Console runs scan nothing first.
@@ -283,9 +323,30 @@ int wmain(int argc, wchar_t** argv) {
         if (unreal) {
             UnrealChoice uc = AskUnrealPreset();
             if (uc.cancelled) return 0; // aborted before anything was touched
-            if (uc.skipCaches) SetExcludedDirs(UnrealExcludeNames());
+            if (uc.skipCaches) {
+                SetExcludedDirs(UnrealExcludeNames());
+                // Planned again: what was selected inside a skipped folder is
+                // no longer taken along and needs its own job.
+                jobs = plan();
+            }
         }
     }
+
+    // Some items have to run first, so then nothing may be renamed ahead.
+    const bool ordered = std::any_of(jobs.begin(), jobs.end(),
+                                     [](const RoboJob& j) { return j.runsFirst; });
+    // Past the last question that calls the whole move off: rename the links.
+    if (op == Operation::Move && !ordered) {
+        std::vector<RoboJob> rest, renamed;
+        for (const RoboJob& j : jobs)
+            (isLink(j) && TryQuickRenameMove(j) ? renamed : rest).push_back(j);
+        jobs = std::move(rest);
+        if (CheckJobs(jobs, sync).problem != PlanProblem::None)
+            for (const RoboJob& j : renamed)
+                MoveFileExW(acutil::ExtLongPath(j.dstDir).c_str(),
+                            acutil::ExtLongPath(j.srcDir).c_str(), 0);
+    }
+    if (!PlanOk(jobs, sync, consoleMode)) return 3; // nothing touched
 
     // ---- sync (mirror): confirmed copy + purge ----
     if (sync) {
@@ -302,15 +363,20 @@ int wmain(int argc, wchar_t** argv) {
                          delScan.files + delScan.dirs);
                 return 3;
             }
-            int worst = RunJobsConsole(op, jobs, Conflict::Replace);
-            if (worst < 8) {
+            MirrorSteps steps;
+            steps.copy = [&] { return RunJobsConsole(op, jobs, Conflict::Replace); };
+            steps.purge = [](const std::vector<std::wstring>& targets) {
                 DeleteSink sink;
                 sink.onError = [](const std::wstring& m) {
                     fwprintf(stderr, L"[AngelCOPY] %s\n", m.c_str());
                 };
-                int rd = DeleteTargets(extras, sink);
-                if (rd > worst) worst = rd;
-            }
+                return DeleteTargets(targets, sink);
+            };
+            steps.onKept = [](const std::wstring& p) {
+                fwprintf(stderr, L"[AngelCOPY] %s%s\n", p.c_str(),
+                         loc::T(loc::S::MirrorKept));
+            };
+            int worst = RunMirror(jobs, extras, steps);
             return worst >= 8 ? worst : 0;
         }
 
@@ -361,7 +427,7 @@ int wmain(int argc, wchar_t** argv) {
     // single rename BEFORE any scan or window: no conflict is possible there,
     // and walking 500k files first would be pure ceremony. Cross-volume or
     // existing destinations fall through to the normal flow.
-    if (op == Operation::Move) {
+    if (op == Operation::Move && !ordered) {
         jobs.erase(std::remove_if(jobs.begin(), jobs.end(), TryQuickRenameMove),
                    jobs.end());
         if (jobs.empty()) return 0; // everything moved by rename — done

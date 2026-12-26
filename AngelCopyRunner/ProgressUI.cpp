@@ -1,5 +1,6 @@
 #include "ProgressUI.h"
 #include "Delete.h"
+#include "Mirror.h"
 #include "VolumeLock.h"
 #include "NativeCopy.h"
 #include "../shared/Localize.h"
@@ -1380,18 +1381,29 @@ int RunSyncWithUI(const std::vector<RoboJob>& jobs,
     return RunUI(loc::T(loc::S::CapSyncing), loc::T(loc::S::HeadSyncing),
                  expectedBytes, expectedFiles, Conflict::Replace, skipped,
                  [&jobs, &extraTargets](Shared& sh) {
-                     int rc = RunCopyJobs(sh, Operation::Copy, jobs,
-                                          Conflict::Replace);
-                     if (InterlockedCompareExchange(&sh.cancel, 0, 0)) return rc;
-                     if (rc >= 8) return rc; // copy failed: do NOT purge
-                     EnterCriticalSection(&sh.cs);
-                     sh.phaseDelete = true;
-                     sh.purgeStartTick = GetTickCount64();
-                     sh.purgeBaseFiles =
-                         sh.doneFiles.load(std::memory_order_relaxed);
-                     LeaveCriticalSection(&sh.cs);
-                     int rd = RunDelete(sh, extraTargets);
-                     return rd > rc ? rd : rc;
+                     MirrorSteps steps;
+                     steps.copy = [&] {
+                         return RunCopyJobs(sh, Operation::Copy, jobs,
+                                            Conflict::Replace);
+                     };
+                     steps.purge = [&](const std::vector<std::wstring>& targets) {
+                         EnterCriticalSection(&sh.cs);
+                         sh.phaseDelete = true;
+                         sh.purgeStartTick = GetTickCount64();
+                         sh.purgeBaseFiles =
+                             sh.doneFiles.load(std::memory_order_relaxed);
+                         LeaveCriticalSection(&sh.cs);
+                         return RunDelete(sh, targets);
+                     };
+                     steps.cancelled = [&] {
+                         return InterlockedCompareExchange(&sh.cancel, 0, 0) != 0;
+                     };
+                     steps.onKept = [&](const std::wstring& path) {
+                         EnterCriticalSection(&sh.cs);
+                         sh.errors.push_back(path + loc::T(loc::S::MirrorKept));
+                         LeaveCriticalSection(&sh.cs);
+                     };
+                     return RunMirror(jobs, extraTargets, steps);
                  },
                  /*deleteMode=*/false, VolumesForPaths(AllJobPaths(jobs)));
 }

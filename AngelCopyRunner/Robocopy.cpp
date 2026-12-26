@@ -32,8 +32,15 @@ std::wstring ParentDir(const std::wstring& path) {
     return p.substr(0, slash);
 }
 
+// "X:\" — the one folder whose path ends in a separator and has no name.
+bool IsDriveRoot(const std::wstring& path) {
+    std::wstring p = StripTrailingSep(path);
+    return p.size() == 3 && p[1] == L':';
+}
+
 std::wstring BaseName(const std::wstring& path) {
     std::wstring p = StripTrailingSep(path);
+    if (IsDriveRoot(p)) return p.substr(0, 1); // whole drive -> folder "X"
     size_t slash = p.find_last_of(L"\\/");
     return (slash == std::wstring::npos) ? p : p.substr(slash + 1);
 }
@@ -49,8 +56,7 @@ bool IsDirectory(const std::wstring& path) {
 }
 
 std::wstring JoinPath(const std::wstring& dir, const std::wstring& name) {
-    std::wstring d = StripTrailingSep(dir);
-    return d + L"\\" + name;
+    return acutil::JoinPath(StripTrailingSep(dir), name);
 }
 
 // \\?\ long-path form for the scan/enumeration side, so a source subtree past
@@ -110,6 +116,94 @@ std::wstring UniqueCopyName(const std::wstring& dir, const std::wstring& name,
     }
 }
 
+bool IsLink(const std::wstring& path) {
+    DWORD a = GetFileAttributesW(Ext(path).c_str());
+    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+// Selected paths, found again under any spelling the disk takes for the same
+// entry: "C:\J\f.txt" lies in a selected "c:\j".
+class SelectedPaths {
+public:
+    bool has(const std::wstring& path) const {
+        auto it = byKey_.find(LowerCopy(path));
+        if (it != byKey_.end())
+            for (const auto& s : it->second)
+                if (acutil::SameEntry(s, path)) return true;
+        return false;
+    }
+    // False if it was there already.
+    bool add(const std::wstring& path) {
+        if (has(path)) return false;
+        byKey_[LowerCopy(path)].push_back(path);
+        return true;
+    }
+
+private:
+    std::unordered_map<std::wstring, std::vector<std::wstring>> byKey_;
+};
+
+// Search results can offer a folder together with something inside it. A move
+// takes the inner item along with its folder, so its own job would only find
+// its source gone. Two exceptions keep the job and run it first: the folder's
+// move does not reach the item (a link or an excluded folder lies between), or
+// the item is reached through a selected link, which must not move away first.
+void DropItemsInMovedFolders(std::vector<RoboJob>& jobs) {
+    SelectedPaths moved, links;
+    for (const RoboJob& j : jobs)
+        if (j.files.empty()) (IsLink(j.srcDir) ? links : moved).add(j.srcDir);
+    enum class Reach { Outside, TakenAlong, First };
+    // Is a move never going to walk into `p`?
+    auto closed = [](const std::wstring& p) {
+        return IsLink(p) || IsExcludedDir(BaseName(p));
+    };
+    auto reach = [&](std::wstring p) { // does a moved folder's walk get into p?
+        std::vector<std::wstring> between;
+        bool throughLink = false;
+        for (;;) {
+            if (moved.has(p)) {
+                for (const auto& d : between)
+                    if (closed(d)) return Reach::First;
+                return Reach::TakenAlong;
+            }
+            if (links.has(p)) throughLink = true;
+            between.push_back(p);
+            const std::wstring up = ParentDir(p);
+            if (up.size() >= p.size())
+                return throughLink ? Reach::First : Reach::Outside;
+            p = up;
+        }
+    };
+    std::vector<RoboJob> first, rest;
+    for (RoboJob& j : jobs) {
+        Reach r = Reach::Outside;
+        if (j.files.empty()) {
+            const std::wstring up = ParentDir(j.srcDir);
+            if (up.size() < j.srcDir.size()) r = reach(up);
+            if (r == Reach::TakenAlong && closed(j.srcDir)) r = Reach::First;
+        } else {
+            r = reach(j.srcDir);
+            if (r == Reach::TakenAlong) { // the walk skips linked files, too
+                std::vector<std::wstring> linked;
+                for (const auto& f : j.files)
+                    if (IsLink(JoinPath(j.srcDir, f))) linked.push_back(f);
+                if (!linked.empty()) { j.files = std::move(linked); r = Reach::First; }
+            }
+        }
+        if (r == Reach::TakenAlong) continue;
+        j.runsFirst = r == Reach::First;
+        (j.runsFirst ? first : rest).push_back(std::move(j));
+    }
+    // Deeper paths first: what lies behind a link goes before the link. Loose
+    // files are one level below their folder, so they precede its own job.
+    auto depth = [](const RoboJob& j) { return j.srcDir.size() + (j.files.empty() ? 0 : 1); };
+    std::stable_sort(first.begin(), first.end(), [&](const RoboJob& a, const RoboJob& b) {
+        return depth(a) > depth(b);
+    });
+    for (RoboJob& j : rest) first.push_back(std::move(j));
+    jobs = std::move(first);
+}
+
 } // namespace
 
 std::vector<RoboJob> PlanJobs(Operation op,
@@ -117,13 +211,18 @@ std::vector<RoboJob> PlanJobs(Operation op,
                               const std::vector<std::wstring>& sources,
                               const std::wstring& copyWord) {
     std::vector<RoboJob> jobs;
-    // parent-dir(lowercased) -> index into `jobs` for grouped loose files
+    // parent dir -> index into `jobs` for grouped loose files. Exact spelling:
+    // in a case-sensitive folder "A" and "a" are two parents.
     std::map<std::wstring, size_t> fileGroups;
+    SelectedPaths seen;
     const bool isCopy = (op == Operation::Copy);
 
     for (const auto& raw : sources) {
         std::wstring src = StripTrailingSep(raw);
         if (src.empty()) continue;
+        // Listed twice. In a case-sensitive folder "README" and "readme" are two
+        // files, so another spelling alone does not make it the same.
+        if (!seen.add(src)) continue;
 
         if (IsDirectory(src)) {
             // Whole-tree copy: C:\a\sub  ->  dest\sub
@@ -160,21 +259,205 @@ std::vector<RoboJob> PlanJobs(Operation op,
 
             // Different folder: group by parent directory so files sharing a
             // folder become one job with multiple file filters.
-            std::wstring key = LowerCopy(parent);
-            auto it = fileGroups.find(key);
+            auto it = fileGroups.find(parent);
             if (it == fileGroups.end()) {
                 RoboJob job;
                 job.srcDir = parent;
                 job.dstDir = dstDir;
                 job.files.push_back(name);
-                fileGroups[key] = jobs.size();
+                fileGroups[parent] = jobs.size();
                 jobs.push_back(std::move(job));
             } else {
                 jobs[it->second].files.push_back(name);
             }
         }
     }
+    if (!isCopy) DropItemsInMovedFolders(jobs);
     return jobs;
+}
+
+namespace {
+
+// Where a path really is: links, subst drives and mount points resolved, on
+// local volumes in volume-GUID form. Two spellings of one folder compare equal
+// this way. File IDs are deliberately not used: a cloned backup disk carries
+// the same volume serial and the same IDs as its original.
+std::wstring FinalPath(const std::wstring& p) {
+    HANDLE h = CreateFileW(Ext(p).c_str(), FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS,
+                           nullptr);
+    if (h == INVALID_HANDLE_VALUE) return L"";
+    std::wstring out;
+    for (DWORD flags : {(DWORD)VOLUME_NAME_GUID, (DWORD)VOLUME_NAME_DOS}) {
+        std::wstring buf(512, L'\0');
+        DWORD n = GetFinalPathNameByHandleW(h, &buf[0], (DWORD)buf.size(), flags);
+        if (n > buf.size()) {
+            buf.resize(n);
+            n = GetFinalPathNameByHandleW(h, &buf[0], (DWORD)buf.size(), flags);
+        }
+        if (n && n < buf.size()) { buf.resize(n); out = std::move(buf); break; }
+    }
+    CloseHandle(h);
+    return out;
+}
+
+// Comparison keys for folders that may not exist yet. The parent is resolved
+// once per distinct folder, so 300 selected folders on a share cost one stat
+// each instead of one open each.
+class DirKeys {
+public:
+    std::wstring Of(const std::wstring& path) {
+        const std::wstring p = StripTrailingSep(path);
+        const std::wstring parent = ParentDir(p);
+        const std::wstring name = BaseName(p);
+        const DWORD a = GetFileAttributesW(Ext(p).c_str());
+        // The last component names itself unless it is a root, a link or
+        // possibly an 8.3 short name.
+        if (PathIsRootW(p.c_str()) || parent.size() >= p.size() ||
+            (a != INVALID_FILE_ATTRIBUTES &&
+             ((a & FILE_ATTRIBUTE_REPARSE_POINT) ||
+              name.find(L'~') != std::wstring::npos))) {
+            std::wstring f = FinalPath(p);
+            return Key(f.empty() ? p : f);
+        }
+        return Key(JoinPath(ParentKey(parent), name));
+    }
+
+private:
+    static std::wstring Key(const std::wstring& p) {
+        return LowerCopy(StripTrailingSep(p));
+    }
+    std::wstring ParentKey(const std::wstring& dir) {
+        // Cached by the exact spelling: in a case-sensitive folder "A" and "a"
+        // are two folders, and two links can lead to different places.
+        const std::wstring k = StripTrailingSep(dir);
+        auto it = cache_.find(k);
+        if (it != cache_.end()) return it->second;
+        std::wstring v = FinalPath(dir);
+        if (v.empty()) {
+            // Missing or unreadable: resolve what is above it, keep the rest.
+            const std::wstring up = ParentDir(dir);
+            v = (PathIsRootW(dir.c_str()) || up.size() >= StripTrailingSep(dir).size())
+                    ? dir : JoinPath(ParentKey(up), BaseName(dir));
+        }
+        v = Key(v);
+        cache_.emplace(k, v);
+        return v;
+    }
+    std::unordered_map<std::wstring, std::wstring> cache_;
+};
+
+bool SameOrInside(const std::wstring& key, const std::wstring& folderKey) {
+    const std::wstring f = JoinPath(folderKey, L"");
+    return key == folderKey || key.compare(0, f.size(), f) == 0;
+}
+
+std::wstring TargetName(const RoboJob& j, size_t i) {
+    return i < j.dstNames.size() ? j.dstNames[i] : j.files[i];
+}
+
+} // namespace
+
+void KeepSameNamesApart(std::vector<RoboJob>& jobs) {
+    // Every name first, so a new "a (2).jpg" cannot land on a real one that is
+    // only planned later.
+    std::unordered_set<std::wstring> planned, used;
+    for (const RoboJob& j : jobs) {
+        if (j.files.empty()) planned.insert(LowerCopy(j.dstDir));
+        for (size_t i = 0; i < j.files.size(); ++i)
+            planned.insert(LowerCopy(JoinPath(j.dstDir, TargetName(j, i))));
+    }
+    // Existing destination entries are deliberately not considered: they are
+    // ordinary conflicts, and repeating a copy must reproduce the same names
+    // instead of piling up numbers.
+    auto freeName = [&](const std::wstring& dir, const std::wstring& name, bool isDir) {
+        for (int n = 2;; ++n) {
+            std::wstring cand = isDir ? name + L" (" + std::to_wstring(n) + L")"
+                                      : NumberedName(name, n);
+            if (planned.insert(LowerCopy(JoinPath(dir, cand))).second) return cand;
+        }
+    };
+    for (RoboJob& j : jobs) {
+        if (j.files.empty()) {
+            if (!used.insert(LowerCopy(j.dstDir)).second) {
+                const std::wstring dir = ParentDir(j.dstDir);
+                j.dstDir = JoinPath(dir, freeName(dir, BaseName(j.dstDir), true));
+            }
+            continue;
+        }
+        for (size_t i = 0; i < j.files.size(); ++i) {
+            if (used.insert(LowerCopy(JoinPath(j.dstDir, TargetName(j, i)))).second)
+                continue;
+            while (j.dstNames.size() < j.files.size())
+                j.dstNames.push_back(j.files[j.dstNames.size()]);
+            j.dstNames[i] = freeName(j.dstDir, j.dstNames[i], false);
+        }
+    }
+}
+
+PlanIssue CheckJobs(const std::vector<RoboJob>& jobs, bool mirror) {
+    DirKeys keys;
+    std::vector<std::wstring> srcKeys, dstKeys;
+    for (const RoboJob& j : jobs) {
+        srcKeys.push_back(keys.Of(j.srcDir));
+        dstKeys.push_back(keys.Of(j.dstDir));
+        if (j.files.empty() && SameOrInside(dstKeys.back(), srcKeys.back()))
+            return {PlanProblem::TargetInsideSource, j.dstDir};
+        // Merging "a\\a" upwards into "a" is fine unless there is an "a\\a\\a":
+        // its files would land on files of the source that are still to be
+        // copied.
+        if (j.files.empty() && !mirror && SameOrInside(srcKeys.back(), dstKeys.back()) &&
+            Exists(JoinPath(j.srcDir, srcKeys.back().substr(
+                                          JoinPath(dstKeys.back(), L"").size()))))
+            return {PlanProblem::TargetOverSource, j.srcDir};
+    }
+    if (!mirror) return {};
+    // A mirror deletes below every destination folder. No source may live
+    // there, and no two sources may share one: each would purge the other's.
+    std::unordered_set<std::wstring> targets, purged;
+    std::vector<std::pair<std::wstring, std::wstring>> written; // key, path
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const RoboJob& j = jobs[i];
+        if (j.files.empty()) {
+            purged.insert(dstKeys[i]);
+            written.emplace_back(dstKeys[i], j.dstDir);
+            if (!targets.insert(dstKeys[i]).second)
+                return {PlanProblem::SameTarget, j.dstDir};
+        }
+        for (size_t k = 0; k < j.files.size(); ++k) {
+            const std::wstring t = JoinPath(dstKeys[i], TargetName(j, k));
+            written.emplace_back(LowerCopy(t), JoinPath(j.dstDir, TargetName(j, k)));
+            if (!targets.insert(LowerCopy(t)).second)
+                return {PlanProblem::SameTarget, JoinPath(j.dstDir, TargetName(j, k))};
+        }
+    }
+    // The names may not nest and the places still do (a destination that is a
+    // link into another one): the outer purge would take the inner files.
+    for (const auto& w : written)
+        for (std::wstring k = w.first;;) {
+            const size_t cut = k.find_last_of(L'\\');
+            if (cut == std::wstring::npos) break;
+            k.resize(cut);
+            if (purged.count(k)) return {PlanProblem::SameTarget, w.second};
+        }
+    for (size_t i = 0; i < jobs.size(); ++i)
+        for (std::wstring k = srcKeys[i];;) { // the source and everything above it
+            if (purged.count(k))
+                return {PlanProblem::SourceInsideTarget, jobs[i].srcDir};
+            const size_t cut = k.find_last_of(L'\\');
+            if (cut == std::wstring::npos) break;
+            k.resize(cut);
+        }
+    return {};
+}
+
+bool SkipsAtRoot(const std::wstring& srcDir, const wchar_t* name) {
+    if (!PathIsRootW(srcDir.c_str())) return false;
+    for (const wchar_t* own : {L"System Volume Information", L"$RECYCLE.BIN",
+                               L"pagefile.sys", L"swapfile.sys", L"hiberfil.sys"})
+        if (_wcsicmp(name, own) == 0) return true;
+    return false;
 }
 
 namespace {
@@ -197,6 +480,8 @@ FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
     WIN32_FILE_ATTRIBUTE_DATA fa{};
     if (!GetFileAttributesExW(Ext(dst).c_str(), GetFileExInfoStandard, &fa))
         return FileClass::Lonely;
+    // A folder where the file belongs is never "the same", whatever its date.
+    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return FileClass::DiffNewer;
 
     dstSize = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
     unsigned long long a = FileTimeToU64(srcTime);
@@ -212,18 +497,18 @@ FileClass ClassifyFile(const std::wstring& dst, unsigned long long srcSize,
 
 namespace {
 
-void CollectClass(ScanResult& acc, FileClass fc, const std::wstring& src) {
-    // Fast-path Lonely entries arrive with an empty src (no strings built);
+void CollectClass(ScanResult& acc, FileClass fc, const std::wstring& dst) {
+    // Fast-path Lonely entries arrive with an empty dst (no strings built);
     // the engine's dstFresh shortcut covers those statlessly anyway.
-    if (g_collectClasses && !src.empty())
-        acc.classes.emplace(LowerCopy(src), fc);
+    if (g_collectClasses && !dst.empty())
+        acc.classes.emplace(dst, fc);
 }
 
 void Account(ScanResult& acc, FileClass fc, unsigned long long size,
              unsigned long long dstSize, const std::wstring& src,
              const std::wstring& dst) {
     unsigned long long grow = (size > dstSize) ? size - dstSize : 0;
-    CollectClass(acc, fc, src);
+    CollectClass(acc, fc, dst);
     switch (fc) {
     case FileClass::Lonely:
         acc.lonelyFiles++; acc.lonelyBytes += size;
@@ -246,11 +531,6 @@ void Account(ScanResult& acc, FileClass fc, unsigned long long size,
     if (g_collectConflicts && acc.conflictItems.size() < kMaxConflictItems)
         acc.conflictItems.push_back(ConflictItem{src, dst, size, dstSize, fc});
 }
-
-// Cap recursion so a pathologically deep tree can't overflow the stack. The
-// scan just stops descending at the cap; the copy walk (NativeCopy) caps
-// identically, so totals and copy stay consistent.
-constexpr int kMaxScanDepth = 900;
 
 // (The former single-threaded ScanTree lives on as WalkForScan below: same
 // walk, but the expensive per-file destination stats fan out to a pool.)
@@ -291,11 +571,11 @@ constexpr size_t kScanBatchFiles = 256;
 void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
                  ScanResult& lonelyAcc, ScanProgress* prog, ScanQueue& queue,
                  int depth, bool dstExists) {
-    if (depth >= kMaxScanDepth) return;
+    if (depth >= kMaxTreeDepth) return;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW(Ext(srcDir + L"\\*").c_str(), FindExInfoBasic,
                                 &fd, FindExSearchNameMatch, nullptr, 0);
-    if (h == INVALID_HANDLE_VALUE) return;
+    if (h == INVALID_HANDLE_VALUE) return; // the copy walk reports it
     std::vector<ScanFileItem> batch;
     auto flush = [&] {
         if (!batch.empty()) { queue.Push(std::move(batch)); batch = {}; }
@@ -308,10 +588,11 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
             IsExcludedDir(fd.cFileName))
             continue; // /XD
+        if (depth == 0 && SkipsAtRoot(srcDir, fd.cFileName)) continue;
 
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            std::wstring src = srcDir + L"\\" + fd.cFileName;
-            std::wstring dst = dstDir + L"\\" + fd.cFileName;
+            std::wstring src = acutil::JoinPath(srcDir, fd.cFileName);
+            std::wstring dst = acutil::JoinPath(dstDir, fd.cFileName);
             bool childDst = dstExists && IsDirectory(dst);
             WalkForScan(src, dst, lonelyAcc, prog, queue, depth + 1, childDst);
         } else {
@@ -323,8 +604,8 @@ void WalkForScan(const std::wstring& srcDir, const std::wstring& dstDir,
                 // class, so the fast path builds no strings at all.
                 Account(lonelyAcc, FileClass::Lonely, size, 0, L"", L"");
             } else {
-                batch.push_back(ScanFileItem{srcDir + L"\\" + fd.cFileName,
-                                             dstDir + L"\\" + fd.cFileName,
+                batch.push_back(ScanFileItem{acutil::JoinPath(srcDir, fd.cFileName),
+                                             acutil::JoinPath(dstDir, fd.cFileName),
                                              size, fd.ftLastWriteTime});
                 if (batch.size() >= kScanBatchFiles) flush();
             }
@@ -391,9 +672,8 @@ ScanResult ScanJobs(const std::vector<RoboJob>& jobs, ScanProgress* prog) {
             for (size_t i = 0; i < job.files.size(); ++i) {
                 const std::wstring& f = job.files[i];
                 if (prog) prog->files.fetch_add(1, std::memory_order_relaxed);
-                std::wstring src = job.srcDir + L"\\" + f;
-                std::wstring dst = job.dstDir + L"\\" +
-                    (i < job.dstNames.size() ? job.dstNames[i] : f);
+                std::wstring src = acutil::JoinPath(job.srcDir, f);
+                std::wstring dst = acutil::JoinPath(job.dstDir, TargetName(job, i));
                 WIN32_FILE_ATTRIBUTE_DATA fa{};
                 if (!GetFileAttributesExW(Ext(src).c_str(), GetFileExInfoStandard, &fa))
                     continue;
@@ -457,6 +737,16 @@ unsigned long long NeededSpaceFor(const ScanResult& s, Conflict policy) {
     return need;
 }
 
+bool IsAbsent(const std::wstring& path) {
+    if (GetFileAttributesW(Ext(path).c_str()) != INVALID_FILE_ATTRIBUTES)
+        return false;
+    // Only these two mean "not there". Access denied, a sharing problem or a
+    // dropped connection say nothing about the entry, and a mirror that took
+    // them for "missing" would delete the backup of a file it could not read.
+    const DWORD e = GetLastError();
+    return e == ERROR_FILE_NOT_FOUND || e == ERROR_PATH_NOT_FOUND;
+}
+
 namespace {
 
 // Walk one destination directory; anything not present in the source (or
@@ -468,7 +758,7 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
                 int depth = 0) {
     // At the depth cap, stop descending WITHOUT emitting extras: an unscanned
     // level must never have its destination entries deleted as "missing".
-    if (depth >= kMaxScanDepth) return;
+    if (depth >= kMaxTreeDepth) return;
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW(Ext(dstDir + L"\\*").c_str(), FindExInfoBasic,
                                 &fd, FindExSearchNameMatch, nullptr, 0);
@@ -483,11 +773,12 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
         if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
             IsExcludedDir(fd.cFileName))
             continue;
+        if (depth == 0 && SkipsAtRoot(srcDir, fd.cFileName)) continue;
         if (prog && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
             prog->files.fetch_add(1, std::memory_order_relaxed);
 
-        std::wstring dst = dstDir + L"\\" + fd.cFileName;
-        std::wstring src = srcDir + L"\\" + fd.cFileName;
+        std::wstring dst = acutil::JoinPath(dstDir, fd.cFileName);
+        std::wstring src = acutil::JoinPath(srcDir, fd.cFileName);
         bool dstIsDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         bool dstIsLink = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
@@ -496,9 +787,17 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
         // twin during the purge — destination data loss in the safest op.
         DWORD sa = GetFileAttributesW(Ext(src).c_str());
         if (sa == INVALID_FILE_ATTRIBUTES) {
-            out.push_back(dst); // not in the source at all
+            if (IsAbsent(src)) out.push_back(dst); // not in the source at all
             continue;
         }
+        // A SOURCE-side reparse point is neither copied nor traversed. The copy
+        // phase skips source links entirely (ScanTree/WalkStream `continue` on
+        // them), so descending here would compare the destination against the
+        // LINK TARGET's contents and purge everything that isn't in it —
+        // destination data loss driven by a link the copy never followed. For
+        // the same reason an entry of another type is no extra: nothing would
+        // take its place.
+        if (sa & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         bool srcIsDir = (sa & FILE_ATTRIBUTE_DIRECTORY) != 0;
         if (srcIsDir != dstIsDir) {
             // Type mismatch: the copy phase can only recreate it if the old
@@ -506,12 +805,6 @@ void FindExtras(const std::wstring& srcDir, const std::wstring& dstDir,
             out.push_back(dst);
             continue;
         }
-        // A SOURCE-side reparse point must not be traversed either. The copy
-        // phase skips source junctions entirely (ScanTree/WalkStream `continue`
-        // on them), so descending here would compare the destination against
-        // the LINK TARGET's contents and purge everything that isn't in it —
-        // destination data loss driven by a link the copy never followed.
-        if (sa & FILE_ATTRIBUTE_REPARSE_POINT) continue;
         if (dstIsDir && !dstIsLink) FindExtras(src, dst, out, prog, depth + 1);
     } while (FindNextFileW(h, &fd));
     FindClose(h);
@@ -525,7 +818,12 @@ std::vector<std::wstring> ScanExtras(const std::vector<RoboJob>& jobs,
     for (const RoboJob& job : jobs) {
         if (prog && prog->cancel.load(std::memory_order_relaxed)) break;
         if (!job.files.empty()) continue; // loose files: plain copy, no purge
-        if (!IsDirectory(job.dstDir)) continue; // nothing there yet
+        if (!IsDirectory(job.dstDir)) {
+            // A file where the selected folder belongs: the mirror replaces it.
+            if (Exists(job.dstDir) && IsDirectory(job.srcDir))
+                extras.push_back(job.dstDir);
+            continue;
+        }
         FindExtras(job.srcDir, job.dstDir, extras, prog);
     }
     return extras;
@@ -566,8 +864,8 @@ void SetCarriedClasses(std::unordered_map<std::wstring, FileClass>&& m) {
 
 bool AnyCarriedClasses() { return !g_carriedClasses.empty(); }
 
-bool LookupCarriedClass(const std::wstring& srcLower, FileClass& fc) {
-    auto it = g_carriedClasses.find(srcLower);
+bool LookupCarriedClass(const std::wstring& dst, FileClass& fc) {
+    auto it = g_carriedClasses.find(dst);
     if (it == g_carriedClasses.end()) return false;
     fc = it->second;
     return true;
@@ -583,8 +881,8 @@ void SetFileDecisions(std::unordered_map<std::wstring, FileDecision>&& m) {
 
 bool AnyFileDecisions() { return !g_fileDecisions.empty(); }
 
-bool LookupFileDecision(const std::wstring& srcLower, FileDecision& d) {
-    auto it = g_fileDecisions.find(srcLower);
+bool LookupFileDecision(const std::wstring& dst, FileDecision& d) {
+    auto it = g_fileDecisions.find(dst);
     if (it == g_fileDecisions.end()) return false;
     d = it->second;
     return true;
@@ -597,7 +895,7 @@ void AdjustForDecisions(const std::vector<ConflictItem>& items, Conflict policy,
     skipped.byChoice = true;
     for (const ConflictItem& it : items) {
         FileDecision d;
-        if (!LookupFileDecision(LowerCopy(it.src), d)) continue;
+        if (!LookupFileDecision(it.dst, d)) continue;
         const unsigned long long grow =
             (it.size > it.dstSize) ? it.size - it.dstSize : 0;
         const bool policyCopies = PolicyCopies(policy, it.fc);

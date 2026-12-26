@@ -146,6 +146,11 @@ const wchar_t* kEn[] = {
     L"as chosen in the conflict prompt",
     L"Keep this one",
     L"\x201CKeep both\x201D saves the new image as: %s",
+    L"The destination is the source folder itself or lies inside it. Nothing was changed.",
+    L"This mirror would delete its own source, because the source lies inside the destination folder. Nothing was changed.",
+    L"Two of the selected items would be mirrored onto the same destination. Mirror them one at a time. Nothing was changed.",
+    L"This would overwrite files of the source itself, because the source lies inside the destination folder. Rename the source folder first. Nothing was changed.",
+    L"  \x2014  previous version kept, the mirror was not completed",
 };
 
 const wchar_t* kDe[] = {
@@ -290,6 +295,11 @@ const wchar_t* kDe[] = {
     L"wie im Konfliktdialog gewählt",
     L"Dieses behalten",
     L"\x201E" L"Beide behalten\x201C speichert das neue Bild als: %s",
+    L"Das Ziel ist der Quellordner selbst oder liegt darin. Es wurde nichts geändert.",
+    L"Dieses Spiegeln würde die eigene Quelle löschen, denn sie liegt im Zielordner. Es wurde nichts geändert.",
+    L"Zwei der ausgewählten Elemente würden auf dasselbe Ziel gespiegelt. Bitte einzeln spiegeln. Es wurde nichts geändert.",
+    L"Dabei würden Dateien der Quelle selbst überschrieben, denn sie liegt im Zielordner. Bitte zuerst den Quellordner umbenennen. Es wurde nichts geändert.",
+    L"  \x2014  bisherige Version behalten, das Spiegeln wurde nicht abgeschlossen",
 };
 
 static_assert(ARRAYSIZE(kEn) == (size_t)S::COUNT, "English table out of sync with enum S");

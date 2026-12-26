@@ -4,6 +4,38 @@ All notable changes to AngelCOPY are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/); this
 project aims to follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **A mirror no longer deletes backups of files it could not read.** An
+  unreadable source folder, a folder that could not be created or a dropped
+  connection left the copy incomplete without counting as a failure, so the
+  deletion ran anyway. All of these are reported now and stop the deletion.
+  Entries that appeared in the source while the mirror was running are kept.
+- **A mirror gets past a file where the source has a folder** (and the
+  reverse). The old entry is set aside, deleted after a complete copy and put
+  back otherwise. Before, such a mirror failed every time.
+- **Items of the same name from different folders no longer overwrite each
+  other.** The later one becomes "name (2)". Moving them used to lose one. A
+  mirror refuses such a selection.
+- **Drive roots work** as source and as destination, including subst and
+  network drives. Files from or to "X:\" were not copied, partly without an
+  error. A whole drive is copied into a folder named after its letter, without
+  "System Volume Information", the recycle bin and the page file.
+- **Copying a folder into itself is refused** instead of nesting copies until
+  the program crashed. So is a mirror whose source lies in the folder it would
+  clean up.
+- **Files of 32 MiB and more keep their named streams** (for example the
+  "downloaded from the internet" mark).
+- **A selected junction is copied as a folder with its contents.** The copy
+  used to be a link back to the original. Moving one to another drive leaves
+  the files it points at alone.
+- **Moving to another drive removes emptied read-only folders** instead of
+  leaving them behind.
+- A selected file that is gone by the time it is copied is reported.
+- Folders nested deeper than 512 levels are reported as an error (the previous
+  limit of 900 crashed before it was reached).
+
 ## [1.6.0] — 2026-10-03
 
 ### Added
