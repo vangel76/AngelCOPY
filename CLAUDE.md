@@ -455,6 +455,22 @@ build.bat                                             REM -> dist\*.dll, *.exe
     entered, same as the deleter. Bench scenario D's "sequential recursive (Delete.cpp
     today)" label is the OLD algorithm kept as the bench baseline, not the
     shipping code.
+  - **All selected items share ONE pool** (`DeleteTargets`), and their
+    attributes are read by eight threads (`StatTargets`). A pool per target made
+    300 selected folders about three times slower than one folder holding them.
+    Each folder is removed as soon as its last batch is through (`TreeState`).
+    **`PlanSelection` is the one reading of a selection**, shared by the count
+    and the delete, so the confirmation matches what gets deleted:
+    - An item listed twice, or inside a selected folder whose walk reaches it,
+      is dropped. Paths differing only in case are compared by the names the
+      disk stores (`SameEntry`): in a case-sensitive folder they are two.
+    - A walk never enters a junction, so an item behind one is not dropped. It
+      goes in an earlier wave (`DeleteWave`), before the link is removed. So does
+      one behind a folder that cannot be queried.
+    - A selected folder's attributes are read again right before its walk. They
+      date from before the first item, and a folder that has since become a
+      junction would be emptied through the link.
+    Tests: `tests\test_delete.cpp` (compile with `Delete.cpp`).
   - **How much delete parallelism buys is DISK-DEPENDENT — measure per disk.**
     An early NVMe measurement of naive (non-sharded) parallelism said "~20% at
     best"; dir-sharded sharding changed that. Measured July 2026 on D: (850
@@ -582,6 +598,13 @@ build.bat                                             REM -> dist\*.dll, *.exe
 - **Speed and ETA use different figures on purpose.** Speed = sliding window
   (what is happening now). ETA = overall average (`done / elapsed`), because the
   window makes the estimate jump on every burst. Don't "unify" them.
+- **The X means Cancel while the engine runs** (same as the "Preparing"
+  window). The window stays until the engine has stopped, then closes by itself,
+  unless there are errors to show. Destroying it right away left the transfer
+  running invisibly.
+- **The clock starts after the queue wait** (`Shared::workTick`, set by the
+  gated worker once it holds the volumes). Speed, ETA and duration all measure
+  from there.
 - **`ProgressUI` layout is in CLIENT coordinates**, window size comes from
   `AdjustWindowRectEx`. Mixing the two silently hid the Close button behind the
   report box (caption + borders are ~39px).

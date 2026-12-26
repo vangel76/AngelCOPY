@@ -11,7 +11,7 @@ if not exist "%VSWHERE%" (
     echo [AngelCOPY] vswhere.exe not found. Install Visual Studio 2022.
     exit /b 1
 )
-for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
+for /f "usebackq tokens=*" %%i in (`"%VSWHERE%" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath`) do set "VSPATH=%%i"
 if not defined VSPATH (
     echo [AngelCOPY] VC++ x64 toolset not found. Add it via the VS Installer.
     exit /b 1
