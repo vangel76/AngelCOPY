@@ -587,7 +587,7 @@ static void TestCarriedClasses() {
     auto jobs = PlanJobs(Operation::Copy, base + L"\\dest", sources);
 
     std::unordered_map<std::wstring, FileClass> m;
-    m[acutil::LowerCopy(base + L"\\dest\\src\\changed.txt")] = FileClass::Same;
+    m[base + L"\\dest\\src\\changed.txt"] = FileClass::Same;
     SetCarriedClasses(std::move(m));
 
     Counts c;
@@ -681,7 +681,7 @@ static void TestFileDecisions() {
             FileDecision d;
             d.action = a;
             d.newName = nn;
-            m[acutil::LowerCopy(D + L"\\" + n)] = d;
+            m[D + L"\\" + n] = d;
         };
         put(L"a.jpg", FileAction::Overwrite, L"");
         put(L"b.jpg", FileAction::Skip, L"");
@@ -729,9 +729,9 @@ static void TestFileDecisions() {
         FileDecision d;
         d.action = FileAction::Rename;
         d.newName = L"p (2).jpg";
-        m[acutil::LowerCopy(base + L"\\dest\\p.jpg")] = d;
+        m[base + L"\\dest\\p.jpg"] = d;
         d.newName = L"q (2).jpg"; // deliberately taken (appeared after the prompt)
-        m[acutil::LowerCopy(base + L"\\dest\\q.jpg")] = d;
+        m[base + L"\\dest\\q.jpg"] = d;
         SetFileDecisions(std::move(m));
     }
     std::vector<std::wstring> mv{base + L"\\src\\p.jpg", base + L"\\src\\q.jpg"};
@@ -802,9 +802,9 @@ static void TestAdjustForDecisions() {
     };
     std::unordered_map<std::wstring, FileDecision> m;
     FileDecision d;
-    d.action = FileAction::Skip;      m[L"c:\\d\\o.jpg"] = d;
-    d.action = FileAction::Overwrite; m[L"c:\\d\\k.jpg"] = d;
-    d.action = FileAction::Rename;    d.newName = L"r (2).jpg"; m[L"c:\\d\\r.jpg"] = d;
+    d.action = FileAction::Skip;      m[L"C:\\d\\o.jpg"] = d;
+    d.action = FileAction::Overwrite; m[L"C:\\d\\k.jpg"] = d;
+    d.action = FileAction::Rename;    d.newName = L"r (2).jpg"; m[L"C:\\d\\r.jpg"] = d;
     SetFileDecisions(std::move(m));
 
     // Policy Replace copies all four: bytes 650, files 4, need = growth 60+190+10+50.
@@ -1096,6 +1096,22 @@ static void TestLinkRoot() {
     RmTree(b);
 }
 
+static void TestLinkRenameWithExclusions() {
+    printf("Move of a junction while folders are excluded:\n");
+    std::wstring b = g_root + L"\\linkexclude";
+    RmTree(b);
+    MakeDirs({b, b + L"\\t", b + L"\\dst", b + L"\\plain"});
+    Shell(L"mklink /J \"" + b + L"\\j\" \"" + b + L"\\t\"");
+    SetExcludedDirs({L"Saved"});
+    auto link = PlanJobs(Operation::Move, b + L"\\dst", {b + L"\\j"}, L"Copy");
+    auto folder = PlanJobs(Operation::Move, b + L"\\dst", {b + L"\\plain"}, L"Copy");
+    check(TryQuickRenameMove(link[0]) && Exists(b + L"\\dst\\j"), "the link is renamed");
+    check(!TryQuickRenameMove(folder[0]), "  a folder is not");
+    SetExcludedDirs({});
+    Shell(L"rd \"" + b + L"\\dst\\j\"");
+    RmTree(b);
+}
+
 static void TestReadonlyDirs() {
     printf("Moving read-only folders:\n");
     std::wstring b = g_root + L"\\rodirs";
@@ -1151,6 +1167,14 @@ static void TestCheckJobs() {
           "names differing only in case may be two files");
     check(problem(b + L"\\ab", {b + L"\\a", b + L"\\o\\a"}, true) == PlanProblem::SameTarget,
           "two sources mirrored onto one folder");
+    MakeDirs({b + L"\\m", b + L"\\l", b + L"\\t", b + L"\\t\\m", b + L"\\t\\m\\sub"});
+    Shell(L"mklink /J \"" + b + L"\\t\\l\" \"" + b + L"\\t\\m\\sub\"");
+    check(problem(b + L"\\t", {b + L"\\m", b + L"\\l"}, true) == PlanProblem::SameTarget,
+          "  or one into the other through a link at the destination");
+    check(PlanJobs(Operation::Move, b, {b + L"\\o\\Ab\\x", b + L"\\o\\ab\\y"}).size() == 2 &&
+              PlanJobs(Operation::Move, b, {b + L"\\o\\\u00C4\\x", b + L"\\o\\\u00E4\\y"})
+                      .size() == 2,
+          "parents differing only in case are not merged");
     RmTree(b);
 }
 
@@ -1187,6 +1211,84 @@ static void TestNestedSelection() {
         check(rc == 1 && c.errors == 0 && Exists(b + L"\\dst\\a\\b\\g.txt") &&
                   !Exists(b + L"\\dst\\b") && !Exists(b + L"\\a"),
               "move: the inner items go along with their folder");
+    }
+    RmTree(b);
+}
+
+// A selected item behind a junction inside a folder that is moved with it.
+static void TestNestedThroughLink() {
+    printf("A folder selected together with a file behind its junction:\n");
+    std::wstring b = g_root + L"\\throughlink";
+    for (int existing = 0; existing < 2; ++existing) {
+        RmTree(b);
+        MakeDirs({b, b + L"\\a", b + L"\\t", b + L"\\dst"});
+        if (existing) MakeDirs({b + L"\\dst\\a"});
+        WriteFileText(b + L"\\t\\f.txt", "f", 0);
+        WriteFileText(b + L"\\a\\own.txt", "o", 0);
+        Shell(L"mklink /J \"" + b + L"\\a\\link\" \"" + b + L"\\t\"");
+        Counts c;
+        int rc = RunPlan(Operation::Move, b + L"\\dst",
+                         {b + L"\\a", b + L"\\a\\link\\f.txt"}, c);
+        check(rc == 1 && c.errors == 0 && ReadText(b + L"\\dst\\f.txt") == "f" &&
+                  Exists(b + L"\\dst\\a\\own.txt"),
+              existing ? "arrives (folder merged)" : "arrives (folder renamed)");
+    }
+    RmTree(b);
+}
+
+static void TestUnknownSourceRoot() {
+    printf("Move of a folder whose attributes cannot be read:\n");
+    std::wstring b = g_root + L"\\unknownroot", p = b + L"\\p", j = p + L"\\j";
+    RmTree(b);
+    MakeDirs({b, p, b + L"\\t", b + L"\\dst", b + L"\\dst\\j"});
+    WriteFileText(b + L"\\t\\f.txt", "f", 0);
+    Shell(L"mklink /J \"" + j + L"\" \"" + b + L"\\t\"");
+    auto jobs = PlanJobs(Operation::Move, b + L"\\dst", {j}, L"Copy");
+    Shell(L"icacls \"" + j + L"\" /L /deny *S-1-1-0:(RA)");
+    Shell(L"icacls \"" + p + L"\" /deny *S-1-1-0:(RD)");
+    if (GetFileAttributesW(j.c_str()) != INVALID_FILE_ATTRIBUTES ||
+        !Exists(j + L"\\f.txt")) {
+        printf("  [SKIP] this machine cannot hide the junction's attributes\n");
+    } else {
+        Counts c;
+        int rc = RunNativeJobs(Operation::Move, jobs, Conflict::Replace, c.Sink());
+        check(rc == 8 && Exists(b + L"\\t\\f.txt"),
+              "is reported, the files behind it stay");
+    }
+    Shell(L"icacls \"" + p + L"\" /remove:d *S-1-1-0");
+    Shell(L"icacls \"" + j + L"\" /L /remove:d *S-1-1-0");
+    Shell(L"rd \"" + j + L"\"");
+    RmTree(b);
+}
+
+// Two files whose names differ only in case, one of them up to date.
+static void TestCaseSensitiveFolder() {
+    printf("Case-sensitive folders, carried verdicts:\n");
+    std::wstring b = g_root + L"\\casesens";
+    for (const wchar_t* have : {L"a.txt", L"A.txt"}) {
+        RmTree(b);
+        MakeDirs({b, b + L"\\src", b + L"\\dst", b + L"\\dst\\src"});
+        for (const wchar_t* d : {L"\\src", L"\\dst\\src"})
+            Shell(L"fsutil file setCaseSensitiveInfo \"" + b + d + L"\" enable");
+        WriteFileText(b + L"\\src\\a.txt", "one", 0);
+        WriteFileText(b + L"\\src\\A.txt", "two", 0);
+        if (ReadText(b + L"\\src\\a.txt") != "one") {
+            printf("  [SKIP] this machine cannot make a folder case-sensitive\n");
+            break;
+        }
+        CopyFileW((b + L"\\src\\" + have).c_str(), (b + L"\\dst\\src\\" + have).c_str(),
+                  FALSE);
+        auto jobs = PlanJobs(Operation::Copy, b + L"\\dst", {b + L"\\src"});
+        SetCollectClasses(true);
+        ScanResult s = ScanJobs(jobs);
+        SetCollectClasses(false);
+        SetCarriedClasses(std::move(s.classes));
+        Counts c;
+        RunNativeJobs(Operation::Copy, jobs, Conflict::Replace, c.Sink());
+        SetCarriedClasses({});
+        check(c.files == 1 && c.skips == 1 && ReadText(b + L"\\dst\\src\\a.txt") == "one" &&
+                  ReadText(b + L"\\dst\\src\\A.txt") == "two",
+              "the missing one of the pair is copied");
     }
     RmTree(b);
 }
@@ -1360,6 +1462,9 @@ int wmain() {
     TestConflictItems();
     TestPathHelpers();
     TestNestedSelection();
+    TestNestedThroughLink();
+    TestUnknownSourceRoot();
+    TestCaseSensitiveFolder();
     TestCheckJobs();
     TestFailuresCount();
     TestSameNames();
@@ -1371,6 +1476,7 @@ int wmain() {
     TestDirListing();
     TestManyJobs();
     TestJobOrder();
+    TestLinkRenameWithExclusions();
 
     RmTree(g_root);
     printf(g_fail ? "\n%d FAILED\n" : "\nALL PASS\n", g_fail);

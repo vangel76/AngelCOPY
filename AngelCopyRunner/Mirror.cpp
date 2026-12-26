@@ -19,6 +19,11 @@ const RoboJob* TwinOf(const std::vector<RoboJob>& jobs, const std::wstring& dst,
                       std::wstring& src) {
     for (const RoboJob& j : jobs) {
         if (!j.files.empty()) continue;
+        if (CompareStringOrdinal(dst.c_str(), -1, j.dstDir.c_str(), -1, TRUE) ==
+            CSTR_EQUAL) {
+            src = j.srcDir;
+            return &j;
+        }
         const std::wstring root = acutil::JoinPath(j.dstDir, L"");
         if (dst.size() > root.size() &&
             CompareStringOrdinal(dst.c_str(), (int)root.size(), root.c_str(),
@@ -47,16 +52,33 @@ bool StillAbsent(const std::vector<RoboJob>& jobs, const std::wstring& dst) {
     return root != INVALID_FILE_ATTRIBUTES && (root & FILE_ATTRIBUTE_DIRECTORY);
 }
 
+// May the mirror write or keep something under this name? Then it is no name
+// for a backup, and a backup that has it now is not ours to delete.
+bool IsIncoming(const std::vector<RoboJob>& jobs, const std::wstring& path) {
+    std::wstring src;
+    if (TwinOf(jobs, path, src) && !IsAbsent(src)) return true;
+    for (const RoboJob& j : jobs)
+        for (size_t i = 0; i < j.files.size(); ++i) {
+            const std::wstring t = acutil::JoinPath(
+                j.dstDir, i < j.dstNames.size() ? j.dstNames[i] : j.files[i]);
+            if (CompareStringOrdinal(path.c_str(), -1, t.c_str(), -1, TRUE) == CSTR_EQUAL)
+                return true;
+        }
+    return false;
+}
+
 struct Aside { std::wstring original, moved; };
 
 // Same folder, so this is a rename on every file system. If the process dies
 // in between, the next mirror finds the entry as an ordinary extra.
-bool MoveAside(const std::wstring& path, Aside& out) {
+bool MoveAside(const std::vector<RoboJob>& jobs, const std::wstring& path,
+               Aside& out) {
     const size_t name = path.find_last_of(L'\\') + 1;
     // Names end at 255 characters; the shortened one stays recognisable.
     const std::wstring base = path.substr(0, name) + path.substr(name, 200);
     for (int n = 1; n < 1000; ++n) {
         std::wstring to = base + L".angelcopy-old-" + std::to_wstring(n);
+        if (IsIncoming(jobs, to)) continue;
         if (MoveFileExW(Ext(path).c_str(), Ext(to).c_str(), 0)) {
             out = {path, std::move(to)};
             return true;
@@ -94,7 +116,7 @@ int RunMirror(const std::vector<RoboJob>& jobs,
     check([&](const std::wstring& p) { return IsTypeClash(jobs, p); });
     for (size_t i = 0; i < extras.size(); ++i) {
         Aside a;
-        if (flag[i] && !cancelled() && MoveAside(extras[i], a))
+        if (flag[i] && !cancelled() && MoveAside(jobs, extras[i], a))
             aside.push_back(std::move(a));
     }
 
@@ -113,13 +135,19 @@ int RunMirror(const std::vector<RoboJob>& jobs,
     for (size_t i = 0; i < extras.size(); ++i)
         if (flag[i]) purge.push_back(extras[i]);
     if (cancelled()) { putAllBack(); return rc; }
+    std::vector<std::wstring> backups; // those handed to the purge
     for (const Aside& a : aside)
-        if (Attributes(a.original) != INVALID_FILE_ATTRIBUTES) purge.push_back(a.moved);
-        else putBack(a); // nothing took its place
+        if (IsIncoming(jobs, a.moved)) { // the source has that name by now
+            if (steps.onKept) steps.onKept(a.moved);
+        } else if (Attributes(a.original) != INVALID_FILE_ATTRIBUTES) {
+            backups.push_back(a.moved);
+        } else {
+            putBack(a); // nothing took its place
+        }
+    purge.insert(purge.end(), backups.begin(), backups.end());
     const int rd = steps.purge(purge);
-    for (const Aside& a : aside) // cancelled or failed on the way
-        if (steps.onKept && Attributes(a.moved) != INVALID_FILE_ATTRIBUTES)
-            steps.onKept(a.moved);
+    for (const auto& b : backups) // cancelled or failed on the way
+        if (steps.onKept && Attributes(b) != INVALID_FILE_ATTRIBUTES) steps.onKept(b);
     return (std::max)(rc, rd);
 }
 

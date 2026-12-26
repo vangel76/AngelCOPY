@@ -52,6 +52,9 @@ struct RoboJob {
     // every file keeps its name. Whole-tree self-copy is handled by renaming
     // dstDir instead, so this stays empty there.
     std::vector<std::wstring> dstNames;
+    // A move item behind a link inside a folder the same plan moves: it has to
+    // run before that folder, while its path still leads there.
+    bool viaLink = false;
 };
 
 // Turn (operation, destination, sources) into a minimal set of robocopy jobs.
@@ -131,7 +134,7 @@ struct ScanResult {
     unsigned long long conflicts = 0;                    // newerFiles + olderFiles
     std::vector<std::wstring> conflictSample;            // capped, for the dialog
 
-    // Per-file verdicts (LowerCopy of the destination path -> class), collected only when
+    // Per-file verdicts (destination path -> class), collected only when
     // SetCollectClasses is on. Handed to the engine via SetCarriedClasses so
     // the copy phase skips its second round of destination stats — on a
     // skip-heavy mirror over a slow target those re-stats WERE the copy
@@ -245,8 +248,9 @@ struct FileDecision {
 };
 
 // Same lifecycle as the carried classes: set once between the prompt and the
-// run, read concurrently by the copy pool. Keyed by the DESTINATION path
-// (LowerCopy): one source can go to two places in one run, a destination is
+// run, read concurrently by the copy pool. Keyed by the DESTINATION path,
+// spelled as the plan spells it (in a case-sensitive folder "a" and "A" are two
+// files): one source can go to two places in one run, a destination is
 // written once. The engine consults it only for files that classify as a conflict
 // (DiffNewer/DiffOlder) at copy time — a file that became identical or
 // vanished at the destination since the prompt needs no decision.
@@ -255,7 +259,7 @@ struct FileDecision {
 // purge phase would delete the very file the user asked to keep.
 void SetFileDecisions(std::unordered_map<std::wstring, FileDecision>&& m);
 bool AnyFileDecisions();
-bool LookupFileDecision(const std::wstring& dstLower, FileDecision& d);
+bool LookupFileDecision(const std::wstring& dst, FileDecision& d);
 
 // Collect ScanResult::conflictItems (default OFF; GUI copy/move turn it on).
 constexpr size_t kMaxConflictItems = 10000;
@@ -323,7 +327,7 @@ constexpr size_t kMaxCarriedClasses = 400000; // ~100 MB worst case
 void SetCollectClasses(bool on); // scan-side collection (default: off)
 void SetCarriedClasses(std::unordered_map<std::wstring, FileClass>&& m);
 bool AnyCarriedClasses();
-bool LookupCarriedClass(const std::wstring& dstLower, FileClass& fc);
+bool LookupCarriedClass(const std::wstring& dst, FileClass& fc);
 
 // The Unreal cache/derived folders the preset skips (proper case, for display
 // and for SetExcludedDirs).
