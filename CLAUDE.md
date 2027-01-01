@@ -11,7 +11,7 @@ once the engine was declared done; `bench\bench.cpp` still measures against
 robocopy.exe directly, and the planning/scan layer keeps its historic file
 name `Robocopy.cpp`. Nothing is invisible — Windows offers no supported hook
 for Ctrl+V or a left drag (see gotchas). Integration is a **right-drag** menu
-(Copy/Move here FAST) plus right-click **Copy / Paste / Delete FAST**. Native
+(Copy/Move here FAST) plus right-click **Paste / Delete / Properties FAST**. Native
 dialogs show progress, conflicts and confirmation. Personal-use, unsigned, x64.
 
 ## Build & test
@@ -20,6 +20,12 @@ dialogs show progress, conflicts and confirmation. Personal-use, unsigned, x64.
 build.bat                                             REM -> dist\*.dll, *.exe
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\AngelCOPY.iss   REM -> dist\AngelCOPY-Setup.exe
 ```
+
+For every release, after a successful installer build, run
+`powershell.exe -NoProfile -File .\scripts\publish-installer.ps1` from the repo root.
+It updates `AngelCOPY-Setup.exe` in both `S:\tools\Valentin` and
+`G:\Meine Ablage\Vali-Software` and verifies each copy against `dist` with SHA-256.
+If a drive is unavailable, report it and rerun the script when it is back.
 
 - Toolchain: Visual Studio 2022, *Desktop development with C++* (x64). `build.bat`
   finds vcvars via `vswhere` itself — run it from a plain prompt.
@@ -716,9 +722,9 @@ build.bat                                             REM -> dist\*.dll, *.exe
 ## Localization
 
 - All user-visible text lives in `shared\Localize.*` (one file, compiled into
-  **both** the DLL and the runner). German if the system UI language is German,
+  the DLL, runner and agent). German if the system UI language is German,
   English otherwise.
-- **`/utf-8` is mandatory** in both compile lines — the tables contain umlauts,
+- **`/utf-8` is mandatory** in all three compile lines — the tables contain umlauts,
   and without it MSVC reads the sources in the ANSI codepage and mangles them.
 - `static_assert` keeps both tables the same length as `enum S`. Add a string to
   the enum and one table only, and the build fails — as intended.
